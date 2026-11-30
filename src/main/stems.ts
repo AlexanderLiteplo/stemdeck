@@ -5,6 +5,7 @@ import { createHash } from 'crypto'
 import { promises as fs, existsSync } from 'fs'
 import { homedir } from 'os'
 import path from 'path'
+import { corruptModelFile, separatorErrors } from './separator-log'
 
 export interface StemResult {
   vocals?: string
@@ -106,10 +107,13 @@ export async function separateStems(trackPath: string, opts: SeparationOptions):
   const outDir = cacheDirFor(trackPath, opts.model)
   await fs.mkdir(outDir, { recursive: true })
 
+  const modelDir = await ensureModelDir()
   const args = [
     trackPath,
     '--model_filename',
     opts.model,
+    '--model_file_dir',
+    modelDir,
     '--output_dir',
     outDir,
     '--output_format',
@@ -118,33 +122,71 @@ export async function separateStems(trackPath: string, opts: SeparationOptions):
     'info'
   ]
 
-  await new Promise<void>((resolve, reject) => {
+  let run = await runSeparator(bin, args, opts.onProgress)
+  // A download cut off mid-way leaves a model that fails its checksum on every
+  // run. Delete it so audio-separator downloads it again, then retry once.
+  const corrupt = corruptModelFile(run.errorLines)
+  if (corrupt && path.dirname(path.resolve(corrupt)) === path.resolve(modelDir)) {
+    opts.onProgress(`Model file ${path.basename(corrupt)} is corrupt, downloading it again`)
+    await fs.rm(corrupt, { force: true })
+    run = await runSeparator(bin, args, opts.onProgress)
+  }
+
+  const stems = await collectStems(outDir)
+  if (!hasAnyStem(stems)) {
+    // audio-separator exits 0 even when it fails, so its ERROR lines carry the reason.
+    const reason = separatorErrors(run.errorLines).join('\n') || run.lastLines.join('\n')
+    throw new Error(`Stem separation failed:\n${reason}`)
+  }
+  return stems
+}
+
+/** audio-separator's default model folder; macOS clears /tmp on reboot. */
+const LEGACY_MODEL_DIR = '/tmp/audio-separator-models'
+
+/** Models live in userData so they survive reboots. The first time, copy over
+ *  what earlier versions downloaded into /tmp rather than fetching it all again. */
+async function ensureModelDir(): Promise<string> {
+  const modelDir = path.join(app.getPath('userData'), 'models')
+  if (!existsSync(modelDir)) {
+    await fs.mkdir(modelDir, { recursive: true })
+    if (existsSync(LEGACY_MODEL_DIR)) {
+      await fs.cp(LEGACY_MODEL_DIR, modelDir, { recursive: true }).catch(() => undefined)
+    }
+  }
+  return modelDir
+}
+
+interface SeparatorRun {
+  /** Every ERROR line, kept in full: tqdm noise would push them out of a short tail. */
+  errorLines: string[]
+  lastLines: string[]
+}
+
+function runSeparator(bin: string, args: string[], onProgress: (line: string) => void): Promise<SeparatorRun> {
+  return new Promise<SeparatorRun>((resolve, reject) => {
     const proc = spawn(bin, args, { env: subprocessEnv() })
     liveProcesses.add(proc)
-    proc.on('close', () => liveProcesses.delete(proc))
+    const errorLines: string[] = []
     let lastLines: string[] = []
     const onData = (data: Buffer) => {
       // tqdm progress bars update via \r without newlines
       for (const raw of data.toString().split(/[\r\n]+/)) {
         const line = raw.trim()
         if (!line) continue
+        if (line.includes(' - ERROR - ')) errorLines.push(line)
         lastLines.push(line)
         if (lastLines.length > 20) lastLines = lastLines.slice(-20)
-        opts.onProgress(line)
+        onProgress(line)
       }
     }
     proc.stdout.on('data', onData)
     proc.stderr.on('data', onData)
     proc.on('error', reject)
     proc.on('close', (code) => {
-      if (code === 0) resolve()
+      liveProcesses.delete(proc)
+      if (code === 0) resolve({ errorLines, lastLines })
       else reject(new Error(`audio-separator exited with code ${code}:\n${lastLines.join('\n')}`))
     })
   })
-
-  const stems = await collectStems(outDir)
-  if (!hasAnyStem(stems)) {
-    throw new Error(`Separation finished but no stem files were found in ${outDir}`)
-  }
-  return stems
 }
