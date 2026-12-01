@@ -152,6 +152,85 @@ body,
   font-weight: 700;
 }
 
+/* ---------- Keys (Camelot) ---------- */
+
+.key-badge {
+  display: inline-block;
+  min-width: 30px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 800;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  color: hsl(var(--key-hue) 85% 72%);
+  background: hsl(var(--key-hue) 60% 50% / 0.16);
+  border: 1px solid hsl(var(--key-hue) 60% 55% / 0.45);
+}
+
+.deck-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+}
+
+.deck-key.in-key {
+  border-color: var(--green);
+}
+
+.deck-key.clash {
+  border-color: var(--red);
+}
+
+.deck-key-shift {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.big-btn.key-sync.clash {
+  border-color: var(--red);
+  color: var(--red);
+}
+
+.key-cell {
+  white-space: nowrap;
+}
+
+.key-name {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+/* "Mixes with deck A/B" marker, in that deck's colour; dimmer when only
+   adjacent on the wheel, which works but is a looser match. */
+.key-mix {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--bg);
+}
+
+.key-mix.deck-a {
+  background: var(--deck-a);
+}
+
+.key-mix.deck-b {
+  background: var(--deck-b);
+}
+
+.key-mix.adjacent {
+  opacity: 0.55;
+}
+
 .deck-clock {
   font-variant-numeric: tabular-nums;
 }

@@ -18,12 +18,15 @@ import {
   setStemVolume,
   scaleTrackBpm,
   setTempo,
+  keySync,
   sync,
   toggleKeylock,
   togglePlay
 } from '../controller'
 import { useStore } from '../state/store'
+import { camelot, deckKeyShift, keyMatch, keyName, trackKey } from '../camelot'
 import { AutotunePanel } from './AutotunePanel'
+import { KeyBadge, MATCH_TEXT, useDeckKeys } from './KeyBadge'
 import { Fader } from './Fader'
 import { Knob } from './Knob'
 import { SectionPads } from './SectionPads'
@@ -58,6 +61,27 @@ export function DeckView({ deckIndex }: { deckIndex: number }) {
   const [dropTarget, setDropTarget] = useState(false)
   const label = deckIndex === 0 ? 'A' : 'B'
   const effectiveBpm = deck.baseBpm ? (deck.baseBpm * deck.tempo).toFixed(1) : '—'
+  const deckKeys = useDeckKeys()
+  const otherLabel = deckIndex === 0 ? 'B' : 'A'
+  const baseKey = track ? trackKey(track) : null
+  const nowKey = deckKeys[deckIndex].key
+  const otherKey = deckKeys[1 - deckIndex].key
+  const keyShift = deckKeyShift(deck)
+  // undefined: nothing to compare against; null: the keys clash
+  const match = nowKey && otherKey ? keyMatch(nowKey, otherKey) : undefined
+  const keyTitle = nowKey
+    ? [
+        keyName(nowKey),
+        keyShift !== 0 && baseKey ? `shifted ${keyShift > 0 ? '+' : ''}${keyShift} st from ${camelot(baseKey)}` : '',
+        match === undefined
+          ? ''
+          : match
+            ? `${MATCH_TEXT[match]} deck ${otherLabel}`
+            : `clashes with deck ${otherLabel}: press KEY to fix`
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
   const tempoPercent = ((deck.tempo - 1) * 100).toFixed(1)
 
   return (
@@ -86,6 +110,17 @@ export function DeckView({ deckIndex }: { deckIndex: number }) {
           {deck.loading ? 'Loading…' : deck.title || 'Load a track from the library'}
         </span>
         <span className="deck-bpm">{effectiveBpm} BPM</span>
+        {nowKey && (
+          <span className={`deck-key ${match === undefined ? '' : match ? 'in-key' : 'clash'}`}>
+            <KeyBadge musicalKey={nowKey} title={keyTitle} />
+            {keyShift !== 0 && (
+              <span className="deck-key-shift">
+                {keyShift > 0 ? '+' : ''}
+                {keyShift}
+              </span>
+            )}
+          </span>
+        )}
         {deck.trackId && deck.baseBpm > 0 && (
           <span className="bpm-octave">
             <button
@@ -177,6 +212,14 @@ export function DeckView({ deckIndex }: { deckIndex: number }) {
             </button>
             <button className="big-btn" onClick={() => sync(deckIndex)}>
               SYNC
+            </button>
+            <button
+              className={`big-btn key-sync ${match === null ? 'clash' : ''}`}
+              disabled={!baseKey || !otherKey}
+              onClick={() => keySync(deckIndex)}
+              title={`Key sync: shift this deck's key by the fewest semitones so it mixes with deck ${otherLabel} (turns keylock on)`}
+            >
+              KEY
             </button>
             <button
               className={`toggle ${deck.keylock ? 'active' : ''}`}

@@ -17,8 +17,10 @@ import {
   scaleTrackBpm,
   setActiveFolder
 } from '../controller'
-import { RECORDINGS_VIEW, useStore } from '../state/store'
+import { RECORDINGS_VIEW, useStore, type TrackInfo } from '../state/store'
 import { stemsOutdated } from '../stem-layout'
+import { keyMatch, keyName, trackKey } from '../camelot'
+import { KeyBadge, MATCH_TEXT, useDeckKeys, type DeckKeyInfo } from './KeyBadge'
 
 const TRACK_DND = 'text/stemdeck-track'
 
@@ -267,6 +269,30 @@ function RecordingsPane() {
   )
 }
 
+/** The track's Camelot key, plus a marker per deck it mixes in key with. */
+function KeyCell({ track, deckKeys }: { track: TrackInfo; deckKeys: DeckKeyInfo[] }) {
+  const key = trackKey(track)
+  if (track.analyzing) return <td className="key-cell dim">…</td>
+  if (!key) return <td className="key-cell dim">—</td>
+  return (
+    <td className="key-cell">
+      <KeyBadge musicalKey={key} />
+      <span className="key-name">{keyName(key)}</span>
+      {deckKeys.map((deck, i) => {
+        if (!deck.key || deck.trackId === track.id) return null
+        const match = keyMatch(key, deck.key)
+        if (!match) return null
+        const label = i === 0 ? 'A' : 'B'
+        return (
+          <span key={label} className={`key-mix deck-${label.toLowerCase()} ${match}`} title={`Mixes with deck ${label}: ${MATCH_TEXT[match]} ${keyName(deck.key)}`}>
+            {label}
+          </span>
+        )
+      })}
+    </td>
+  )
+}
+
 function TrackTable() {
   const library = useStore((s) => s.library)
   const activeFolderId = useStore((s) => s.activeFolderId)
@@ -274,6 +300,7 @@ function TrackTable() {
   const stemEngine = useStore((s) => s.stemEngine)
   const modelStemCount = useStore((s) => s.stemModels[s.selectedModel]?.stems ?? 0)
   const splitVocals = useStore((s) => s.splitVocals)
+  const deckKeys = useDeckKeys()
 
   const tracks = library.filter((t) => activeFolderId === null || t.folderId === activeFolderId)
   const activeCrate = folders.find((f) => f.id === activeFolderId)
@@ -295,6 +322,7 @@ function TrackTable() {
         <tr>
           <th>Track</th>
           <th>BPM</th>
+          <th title="Camelot key. A coloured A or B marks tracks that mix in key with what's on that deck.">Key</th>
           <th>Length</th>
           <th>Stems</th>
           <th></th>
@@ -348,6 +376,7 @@ function TrackTable() {
                 </>
               )}
             </td>
+            <KeyCell track={track} deckKeys={deckKeys} />
             <td>{formatDuration(track.duration)}</td>
             <td>
               {track.stems && !track.separating ? (
