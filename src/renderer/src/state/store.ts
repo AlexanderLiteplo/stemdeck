@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { RecordingInfo, StemPaths } from '../types'
+import type { RecordingInfo, StemModelInfo, StemPaths } from '../types'
 
 /** Sentinel active-view id for the recordings pane (not a real crate). */
 export const RECORDINGS_VIEW = '__recordings__'
@@ -114,10 +114,12 @@ export interface MixerChannelState {
 export interface AppState {
   engineReady: boolean
   stemEngine: { available: boolean; bin: string | null; checked: boolean }
-  stemModels: Record<string, { label: string; stems: number }>
+  stemModels: Record<string, StemModelInfo>
   selectedModel: string
   /** Automatically queue stem separation for newly added tracks. */
   autoStems: boolean
+  /** Split the vocal stem into lead and backing vocals after separating. */
+  splitVocals: boolean
   library: TrackInfo[]
   folders: Folder[]
   /** Selected crate id, RECORDINGS_VIEW, or null for "All Tracks". */
@@ -186,8 +188,9 @@ export const useStore = create<AppState>(() => ({
   engineReady: false,
   stemEngine: { available: false, bin: null, checked: false },
   stemModels: {},
-  selectedModel: 'htdemucs_ft.yaml',
+  selectedModel: 'BS-Roformer-SW.ckpt',
   autoStems: true,
+  splitVocals: true,
   library: [],
   folders: [],
   activeFolderId: null,

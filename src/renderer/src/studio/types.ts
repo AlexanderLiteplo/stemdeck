@@ -176,7 +176,17 @@ export interface DrumKit {
   room: number
 }
 
-export type ChopSource = 'mix' | 'vocals' | 'drums' | 'bass' | 'other' | 'instrumental'
+export type ChopSource =
+  | 'mix'
+  | 'vocals'
+  | 'lead'
+  | 'backing'
+  | 'drums'
+  | 'bass'
+  | 'guitar'
+  | 'piano'
+  | 'other'
+  | 'instrumental'
 
 export interface ChopSettings {
   trackId: string | null

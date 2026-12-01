@@ -16,8 +16,6 @@ import type { AutotuneSettings } from '../../../worklet/autotune-dsp'
 
 export type { AutotuneSettings } from '../../../worklet/autotune-dsp'
 
-export const STEM_NAMES = ['Vocals', 'Drums', 'Bass', 'Other'] as const
-
 export interface LoadedStem {
   name: string
   buffer: AudioBuffer

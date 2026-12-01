@@ -18,6 +18,7 @@ import {
   setActiveFolder
 } from '../controller'
 import { RECORDINGS_VIEW, useStore } from '../state/store'
+import { stemsOutdated } from '../stem-layout'
 
 const TRACK_DND = 'text/stemdeck-track'
 
@@ -271,6 +272,8 @@ function TrackTable() {
   const activeFolderId = useStore((s) => s.activeFolderId)
   const folders = useStore((s) => s.folders)
   const stemEngine = useStore((s) => s.stemEngine)
+  const modelStemCount = useStore((s) => s.stemModels[s.selectedModel]?.stems ?? 0)
+  const splitVocals = useStore((s) => s.splitVocals)
 
   const tracks = library.filter((t) => activeFolderId === null || t.folderId === activeFolderId)
   const activeCrate = folders.find((f) => f.id === activeFolderId)
@@ -347,8 +350,19 @@ function TrackTable() {
             </td>
             <td>{formatDuration(track.duration)}</td>
             <td>
-              {track.stems ? (
-                <span className="stems-badge">✓ ready</span>
+              {track.stems && !track.separating ? (
+                <>
+                  <span className="stems-badge">✓ ready</span>
+                  {stemEngine.available && stemsOutdated(track.stems, modelStemCount, splitVocals) && (
+                    <button
+                      className="mini-btn"
+                      title="Split again with the current stem settings, to get the stems this track is missing (guitar, piano, lead/backing vocals)"
+                      onClick={() => queueSeparation(track.id)}
+                    >
+                      upgrade
+                    </button>
+                  )}
+                </>
               ) : track.separating ? (
                 <span className="stems-badge working" title={track.stemStatus}>
                   splitting {track.stemStatus.match(/(\d{1,3})(?:\.\d+)?%/)?.[1] ?? '…'}
@@ -394,6 +408,7 @@ export function Library() {
   const stemModels = useStore((s) => s.stemModels)
   const selectedModel = useStore((s) => s.selectedModel)
   const autoStems = useStore((s) => s.autoStems)
+  const splitVocals = useStore((s) => s.splitVocals)
   const activeFolderId = useStore((s) => s.activeFolderId)
   const viewingRecordings = activeFolderId === RECORDINGS_VIEW
 
@@ -452,6 +467,21 @@ export function Library() {
                   }}
                 />{' '}
                 auto-stems
+              </label>
+              <label
+                className="auto-stems"
+                title="After splitting, separate the lead vocal from the backing vocals so each gets its own stem"
+              >
+                <input
+                  type="checkbox"
+                  checked={splitVocals}
+                  disabled={!stemEngine.available}
+                  onChange={(e) => {
+                    useStore.setState({ splitVocals: e.target.checked })
+                    void saveLibrary()
+                  }}
+                />{' '}
+                lead/backing vox
               </label>
               <span
                 className={`engine-status ${stemEngine.available ? 'ok' : 'missing'}`}

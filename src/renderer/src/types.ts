@@ -1,9 +1,30 @@
+/** Paths to a track's stem files. Lead and backing exist when the vocal stem
+ *  was split; guitar and piano come from the 6-stem model. */
 export interface StemPaths {
+  lead?: string
   vocals?: string
+  backing?: string
   drums?: string
   bass?: string
+  guitar?: string
+  piano?: string
   other?: string
   instrumental?: string
+}
+
+export interface StemModelInfo {
+  label: string
+  stems: number
+}
+
+export interface StemModelList {
+  models: Record<string, StemModelInfo>
+  defaultModel: string
+}
+
+export interface SeparationOutcome {
+  stems: StemPaths
+  warning?: string
 }
 
 export interface StemProgressEvent {
@@ -15,10 +36,10 @@ export interface StemDeckApi {
   openAudioDialog(): Promise<string[]>
   readFile(filePath: string): Promise<ArrayBuffer>
   getPathForFile(file: File): string
-  stemModels(): Promise<Record<string, { label: string; stems: number }>>
+  stemModels(): Promise<StemModelList>
   checkStemEngine(): Promise<{ available: boolean; bin: string | null }>
   getCachedStems(trackPath: string, model: string): Promise<StemPaths | null>
-  separateStems(trackPath: string, model: string): Promise<StemPaths>
+  separateStems(trackPath: string, model: string, splitVocals: boolean): Promise<SeparationOutcome>
   onStemProgress(callback: (event: StemProgressEvent) => void): () => void
   saveRecording(data: ArrayBuffer): Promise<string | null>
   saveReel(data: ArrayBuffer): Promise<string | null>
@@ -71,7 +92,10 @@ export interface PersistedFolder {
 export interface PersistedLibrary {
   version: 1
   selectedModel: string
+  /** 2 once the saved model was moved off the old Demucs default. */
+  stemModelV?: number
   autoStems?: boolean
+  splitVocals?: boolean
   tracks: PersistedTrack[]
   folders?: PersistedFolder[]
 }

@@ -6,26 +6,36 @@ import { promises as fs, existsSync } from 'fs'
 import { homedir } from 'os'
 import path from 'path'
 import { corruptModelFile, separatorErrors } from './separator-log'
+import { hasAnyStem, stemKeyForFile, type StemResult } from './stem-files'
 
-export interface StemResult {
-  vocals?: string
-  drums?: string
-  bass?: string
-  other?: string
-  instrumental?: string
-}
+export type { StemResult }
 
 export interface SeparationOptions {
   model: string
+  /** Also split the vocal stem into lead and backing vocals. */
+  splitVocals: boolean
   onProgress: (line: string) => void
 }
 
-/** Models exposed in the UI. htdemucs_ft is the 4-stem DJ default;
- *  BS-Roformer is SOTA for vocal/instrumental splits. */
+export interface SeparationOutcome {
+  stems: StemResult
+  /** Set when the main stems worked but the lead/backing split did not. */
+  warning?: string
+}
+
+/** Models exposed in the UI, best first. BS-Roformer-SW gives six clean stems;
+ *  Demucs is faster; the 2-stem BS-Roformer is for vocal/instrumental only. */
 export const STEM_MODELS = {
-  'htdemucs_ft.yaml': { label: 'Demucs v4 FT (4 stems: vocals/drums/bass/other)', stems: 4 },
-  'model_bs_roformer_ep_317_sdr_12.9755.ckpt': { label: 'BS-Roformer SOTA (vocals + instrumental)', stems: 2 }
+  'BS-Roformer-SW.ckpt': { label: 'BS-Roformer SW (6 stems: vocals/drums/bass/guitar/piano/other)', stems: 6 },
+  'htdemucs_ft.yaml': { label: 'Demucs v4 FT, faster (4 stems: vocals/drums/bass/other)', stems: 4 },
+  'model_bs_roformer_ep_317_sdr_12.9755.ckpt': { label: 'BS-Roformer (vocals + instrumental)', stems: 2 }
 } as const
+
+export const DEFAULT_STEM_MODEL = 'BS-Roformer-SW.ckpt'
+
+/** Splits a vocal stem into lead and backing vocals. */
+const VOCAL_SPLIT_MODEL = 'mel_band_roformer_karaoke_becruily.ckpt'
+const VOCAL_SPLIT_DIR = 'lead-backing'
 
 const BIN_CANDIDATES = [
   'audio-separator',
@@ -66,52 +76,59 @@ function cacheDirFor(trackPath: string, model: string): string {
   return path.join(app.getPath('userData'), 'stems', hash)
 }
 
-/** Map output files to stem names based on audio-separator's "(Stem)" naming convention. */
-async function collectStems(dir: string): Promise<StemResult> {
+async function collectStems(dir: string, pass: 'main' | 'vocal-split'): Promise<StemResult> {
   const result: StemResult = {}
-  const files = await fs.readdir(dir)
-  for (const file of files) {
-    if (!/\.(wav|flac|mp3)$/i.test(file)) continue
-    const lower = file.toLowerCase()
-    const full = path.join(dir, file)
-    if (lower.includes('(vocals)')) result.vocals = full
-    else if (lower.includes('(drums)')) result.drums = full
-    else if (lower.includes('(bass)')) result.bass = full
-    else if (lower.includes('(other)')) result.other = full
-    else if (lower.includes('(instrumental)')) result.instrumental = full
+  if (!existsSync(dir)) return result
+  for (const file of await fs.readdir(dir)) {
+    const key = stemKeyForFile(file, pass)
+    if (key) result[key] = path.join(dir, file)
   }
   return result
 }
 
-function hasAnyStem(r: StemResult): boolean {
-  return Boolean(r.vocals || r.drums || r.bass || r.other || r.instrumental)
-}
-
+/** The main stems plus the lead/backing split when it has been made. */
 export async function getCachedStems(trackPath: string, model: string): Promise<StemResult | null> {
   const dir = cacheDirFor(trackPath, model)
-  if (!existsSync(dir)) return null
-  const stems = await collectStems(dir)
-  return hasAnyStem(stems) ? stems : null
+  const stems = await collectStems(dir, 'main')
+  if (!hasAnyStem(stems)) return null
+  return { ...stems, ...(await collectStems(path.join(dir, VOCAL_SPLIT_DIR), 'vocal-split')) }
 }
 
-export async function separateStems(trackPath: string, opts: SeparationOptions): Promise<StemResult> {
+export async function separateStems(trackPath: string, opts: SeparationOptions): Promise<SeparationOutcome> {
   const bin = await findSeparatorBin()
   if (!bin) {
     throw new Error(
       'audio-separator not found. Install it with: pipx install "audio-separator[cpu]" (see README)'
     )
   }
-  const cached = await getCachedStems(trackPath, opts.model)
-  if (cached) return cached
-
   const outDir = cacheDirFor(trackPath, opts.model)
-  await fs.mkdir(outDir, { recursive: true })
+  const stems = (await getCachedStems(trackPath, opts.model)) ?? (await separate(bin, trackPath, opts.model, outDir, 'main', opts.onProgress))
+  if (!opts.splitVocals || !stems.vocals || stems.lead) return { stems }
 
+  opts.onProgress('Splitting lead and backing vocals…')
+  try {
+    const split = await separate(bin, stems.vocals, VOCAL_SPLIT_MODEL, path.join(outDir, VOCAL_SPLIT_DIR), 'vocal-split', opts.onProgress)
+    return { stems: { ...stems, ...split } }
+  } catch (err) {
+    return { stems, warning: `Lead/backing vocal split failed: ${(err as Error).message}` }
+  }
+}
+
+/** One audio-separator run on `input`, writing its stems into `outDir`. */
+async function separate(
+  bin: string,
+  input: string,
+  model: string,
+  outDir: string,
+  pass: 'main' | 'vocal-split',
+  onProgress: (line: string) => void
+): Promise<StemResult> {
+  await fs.mkdir(outDir, { recursive: true })
   const modelDir = await ensureModelDir()
   const args = [
-    trackPath,
+    input,
     '--model_filename',
-    opts.model,
+    model,
     '--model_file_dir',
     modelDir,
     '--output_dir',
@@ -122,17 +139,17 @@ export async function separateStems(trackPath: string, opts: SeparationOptions):
     'info'
   ]
 
-  let run = await runSeparator(bin, args, opts.onProgress)
+  let run = await runSeparator(bin, args, onProgress)
   // A download cut off mid-way leaves a model that fails its checksum on every
   // run. Delete it so audio-separator downloads it again, then retry once.
   const corrupt = corruptModelFile(run.errorLines)
   if (corrupt && path.dirname(path.resolve(corrupt)) === path.resolve(modelDir)) {
-    opts.onProgress(`Model file ${path.basename(corrupt)} is corrupt, downloading it again`)
+    onProgress(`Model file ${path.basename(corrupt)} is corrupt, downloading it again`)
     await fs.rm(corrupt, { force: true })
-    run = await runSeparator(bin, args, opts.onProgress)
+    run = await runSeparator(bin, args, onProgress)
   }
 
-  const stems = await collectStems(outDir)
+  const stems = await collectStems(outDir, pass)
   if (!hasAnyStem(stems)) {
     // audio-separator exits 0 even when it fails, so its ERROR lines carry the reason.
     const reason = separatorErrors(run.errorLines).join('\n') || run.lastLines.join('\n')

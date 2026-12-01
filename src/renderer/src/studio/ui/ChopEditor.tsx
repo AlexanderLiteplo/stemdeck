@@ -16,12 +16,18 @@ import { CHOP_PADS, type ChopSettings, type ChopSource } from '../types'
 import { Param, Seg, fmt } from './Param'
 import { usePadFlash } from './usePadFlash'
 
-const SOURCES: { id: ChopSource; label: string }[] = [
-  { id: 'mix', label: 'FULL' },
-  { id: 'vocals', label: 'VOX' },
-  { id: 'drums', label: 'DRUMS' },
-  { id: 'bass', label: 'BASS' },
-  { id: 'other', label: 'MELODY' },
+/** `always` sources show disabled until stems exist; the rest only appear
+ *  when the track's stems include them (6-stem model, lead/backing split). */
+const SOURCES: { id: ChopSource; label: string; always?: boolean }[] = [
+  { id: 'mix', label: 'FULL', always: true },
+  { id: 'vocals', label: 'VOX', always: true },
+  { id: 'lead', label: 'LEAD' },
+  { id: 'backing', label: 'BACK VOX' },
+  { id: 'drums', label: 'DRUMS', always: true },
+  { id: 'bass', label: 'BASS', always: true },
+  { id: 'guitar', label: 'GTR' },
+  { id: 'piano', label: 'KEYS' },
+  { id: 'other', label: 'MELODY', always: true },
   { id: 'instrumental', label: 'INST' }
 ]
 
@@ -89,7 +95,7 @@ export function ChopEditor() {
         <div className="seg" {...tip('Stem', 'Chop just one part of the song — e.g. only the vocals or only the drums. Needs the track’s stems split (✂ SPLIT STEMS on a deck).')}>
           {SOURCES.map((s) => {
             const available = s.id === 'mix' || !!track?.stems?.[s.id as Exclude<ChopSource, 'mix'>]
-            if (!available && s.id === 'instrumental') return null
+            if (!available && !s.always) return null
             return (
               <button
                 key={s.id}
