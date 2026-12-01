@@ -22,6 +22,7 @@ import {
 import { ReelRecorder } from './video/reel'
 import type { PersistedFolder, PersistedLibrary, PersistedTrack } from './types'
 import { deckStems, stemsOutdated } from './stem-layout'
+import { camelot, deckKey, keyName, keySyncShift, shiftKey, trackKey } from './camelot'
 
 /** Waveform peak data lives outside the store (too big for React state). */
 export const trackPeaks = new Map<string, WaveformPeaks>()
@@ -31,8 +32,11 @@ export const deckHiPeaks: (WaveformPeaks | null)[] = [null, null]
 
 let trackCounter = 0
 
-/** Bump when the BPM pipeline changes; older library entries re-analyze on startup. */
-const ANALYSIS_VERSION = 2
+/** Bump when the BPM or key pipeline changes; older library entries re-analyze on startup. */
+const ANALYSIS_VERSION = 3
+/** v3 changed only key detection (whole track, and keys for libraries analysed
+ *  before key detection existed), so v2 tracks keep their BPM and beat grid. */
+const KEY_ONLY_FROM_VERSION = 2
 
 let initPromise: Promise<void> | null = null
 
@@ -253,11 +257,12 @@ async function migrateStaleAnalyses(): Promise<void> {
     .library.filter((t) => t.analysisV < ANALYSIS_VERSION)
     .map((t) => t.id)
   if (stale.length === 0) return
-  showToast(`Upgrading BPM analysis for ${stale.length} track${stale.length > 1 ? 's' : ''}…`)
+  showToast(`Upgrading track analysis for ${stale.length} track${stale.length > 1 ? 's' : ''}…`)
   for (const trackId of stale) {
-    await reanalyzeTrack(trackId)
+    const track = useStore.getState().library.find((t) => t.id === trackId)
+    await reanalyzeTrack(trackId, { keyOnly: (track?.analysisV ?? 0) >= KEY_ONLY_FROM_VERSION })
   }
-  showToast('BPM analysis upgrade complete ✓')
+  showToast('Track analysis upgrade complete ✓')
 }
 
 // ---------- Library ----------
@@ -309,7 +314,9 @@ async function addTrackPaths(paths: string[]): Promise<void> {
   }
 }
 
-async function analyzeTrack(track: TrackInfo, model: string): Promise<void> {
+/** Decode and analyse a track. `keyOnly` refreshes just the key, keeping the
+ *  BPM and beat grid, which the user may have corrected (×½, ×2). */
+async function analyzeTrack(track: TrackInfo, model: string, keyOnly = false): Promise<void> {
   try {
     const data = await window.stemdeck.readFile(track.path)
     const buffer = await engine.decode(data)
@@ -319,9 +326,7 @@ async function analyzeTrack(track: TrackInfo, model: string): Promise<void> {
     if (!cached && useStore.getState().autoStems) queueSeparation(track.id)
     const { bpm, firstBeat, confidence, key, scale, keyStrength } = await analyzeBpm(buffer)
     updateTrack(track.id, {
-      bpm,
-      firstBeat,
-      bpmConfidence: confidence,
+      ...(keyOnly ? {} : { bpm, firstBeat, bpmConfidence: confidence }),
       musicalKey: key,
       musicalScale: scale,
       keyStrength: keyStrength ?? 0,
@@ -352,13 +357,13 @@ export function scaleTrackBpm(trackId: string, factor: 0.5 | 2): void {
   void saveLibrary()
 }
 
-/** Re-run BPM/waveform analysis (e.g. after detector improvements). */
-export async function reanalyzeTrack(trackId: string): Promise<void> {
+/** Re-run BPM/key/waveform analysis (e.g. after detector improvements). */
+export async function reanalyzeTrack(trackId: string, { keyOnly = false } = {}): Promise<void> {
   const { library, selectedModel } = useStore.getState()
   const track = library.find((t) => t.id === trackId)
   if (!track || track.analyzing) return
   updateTrack(trackId, { analyzing: true })
-  await analyzeTrack({ ...track, analyzing: true }, selectedModel)
+  await analyzeTrack({ ...track, analyzing: true }, selectedModel, keyOnly)
 }
 
 // ---------- Crates (folders) ----------
@@ -593,6 +598,30 @@ export function toggleKeylock(deckIndex: number): void {
   } else {
     updateDeck(deckIndex, { keylock: next })
   }
+}
+
+/** Shift this deck's key so it mixes with the other deck (Camelot wheel):
+ *  turns keylock on and moves the key shift by the fewest semitones. */
+export function keySync(deckIndex: number): void {
+  const { decks, library } = useStore.getState()
+  const me = decks[deckIndex]
+  const other = decks[1 - deckIndex]
+  const find = (id: string | null) => (id ? library.find((t) => t.id === id) : undefined)
+  const mine = find(me.trackId)
+  const theirs = find(other.trackId)
+  const myKey = mine ? trackKey(mine) : null
+  const target = theirs ? deckKey(trackKey(theirs), other) : null
+  if (!myKey || !target) {
+    showToast('Key sync needs a track with a detected key on both decks')
+    return
+  }
+  const shift = keySyncShift(myKey, target)
+  if (shift === null) return
+  if (!me.keylock) toggleKeylock(deckIndex)
+  setPitch(deckIndex, shift)
+  const now = shiftKey(myKey, shift)
+  const moved = shift === 0 ? 'already in key' : `${shift > 0 ? '+' : ''}${shift} st`
+  showToast(`Deck ${deckIndex === 0 ? 'A' : 'B'} now ${camelot(now)} (${keyName(now)}), ${moved}, mixes with ${camelot(target)}`)
 }
 
 const PITCH_RANGES = [0.08, 0.16, 0.5]
