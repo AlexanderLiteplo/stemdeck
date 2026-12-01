@@ -269,6 +269,23 @@ function RecordingsPane() {
   )
 }
 
+/** Where a track waits for splitting; clicking split on another track puts
+ *  that one ahead of the background backlog. */
+function QueuedBadge({ trackId, position }: { trackId: string; position: number }) {
+  return (
+    <>
+      <span className="stems-badge queued" title="Waiting for the current split to finish (one runs at a time)">
+        {position === 0 ? 'next' : `queued #${position + 1}`}
+      </span>
+      {position > 0 && (
+        <button className="mini-btn" title="Split this track next, ahead of the queue" onClick={() => queueSeparation(trackId)}>
+          split next
+        </button>
+      )}
+    </>
+  )
+}
+
 /** The track's Camelot key, plus a marker per deck it mixes in key with. */
 function KeyCell({ track, deckKeys }: { track: TrackInfo; deckKeys: DeckKeyInfo[] }) {
   const key = trackKey(track)
@@ -300,6 +317,7 @@ function TrackTable() {
   const stemEngine = useStore((s) => s.stemEngine)
   const modelStemCount = useStore((s) => s.stemModels[s.selectedModel]?.stems ?? 0)
   const splitVocals = useStore((s) => s.splitVocals)
+  const stemQueue = useStore((s) => s.stemQueue)
   const deckKeys = useDeckKeys()
 
   const tracks = library.filter((t) => activeFolderId === null || t.folderId === activeFolderId)
@@ -379,7 +397,9 @@ function TrackTable() {
             <KeyCell track={track} deckKeys={deckKeys} />
             <td>{formatDuration(track.duration)}</td>
             <td>
-              {track.stems && !track.separating ? (
+              {stemQueue.includes(track.id) ? (
+                <QueuedBadge trackId={track.id} position={stemQueue.indexOf(track.id)} />
+              ) : track.stems && !track.separating ? (
                 <>
                   <span className="stems-badge">✓ ready</span>
                   {stemEngine.available && stemsOutdated(track.stems, modelStemCount, splitVocals) && (

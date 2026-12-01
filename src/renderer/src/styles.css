@@ -954,6 +954,10 @@ button:disabled {
   color: var(--yellow);
 }
 
+.stems-badge.queued {
+  color: var(--dim);
+}
+
 .mini-btn {
   padding: 3px 8px;
   font-size: 11px;

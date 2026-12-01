@@ -58,6 +58,7 @@ export function DeckView({ deckIndex }: { deckIndex: number }) {
   const deck = useStore((s) => s.decks[deckIndex])
   const track = useStore((s) => s.library.find((t) => t.id === deck.trackId))
   const stemEngineAvailable = useStore((s) => s.stemEngine.available)
+  const queuePosition = useStore((s) => (deck.trackId ? s.stemQueue.indexOf(deck.trackId) : -1))
   const [dropTarget, setDropTarget] = useState(false)
   const label = deckIndex === 0 ? 'A' : 'B'
   const effectiveBpm = deck.baseBpm ? (deck.baseBpm * deck.tempo).toFixed(1) : '—'
@@ -302,6 +303,18 @@ export function DeckView({ deckIndex }: { deckIndex: number }) {
                 <span className="stems-hint separating" title={track.stemStatus}>
                   Separating stems… {track.stemStatus}
                 </span>
+              ) : queuePosition === 0 ? (
+                <span className="stems-hint" title="One split runs at a time">
+                  ⏳ Splitting next, after the current split
+                </span>
+              ) : queuePosition > 0 ? (
+                <button
+                  className="toggle"
+                  onClick={() => queueSeparation(track.id)}
+                  title="This track is waiting behind other splits. Click to split it next."
+                >
+                  ⏳ QUEUED #{queuePosition + 1} — SPLIT NEXT
+                </button>
               ) : (
                 <button
                   className="toggle"

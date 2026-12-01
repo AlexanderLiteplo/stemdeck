@@ -22,6 +22,7 @@ import {
 import { ReelRecorder } from './video/reel'
 import type { PersistedFolder, PersistedLibrary, PersistedTrack } from './types'
 import { deckStems, stemsOutdated } from './stem-layout'
+import { enqueue } from './stem-queue'
 import { camelot, deckKey, keyName, keySyncShift, shiftKey, trackKey } from './camelot'
 
 /** Waveform peak data lives outside the store (too big for React state). */
@@ -80,7 +81,7 @@ async function initAppOnce(): Promise<void> {
   // missing, or interrupted mid-split by an app quit)
   if (useStore.getState().autoStems && useStore.getState().stemEngine.available) {
     for (const track of useStore.getState().library) {
-      if (!track.stems) queueSeparation(track.id)
+      if (!track.stems) queueSeparation(track.id, { urgent: false })
     }
   }
   window.stemdeck.onStemProgress(({ trackPath, line }) => {
@@ -323,7 +324,7 @@ async function analyzeTrack(track: TrackInfo, model: string, keyOnly = false): P
     trackPeaks.set(track.id, computePeaks(buffer))
     const cached = await window.stemdeck.getCachedStems(track.path, model)
     updateTrack(track.id, { duration: buffer.duration, stems: cached })
-    if (!cached && useStore.getState().autoStems) queueSeparation(track.id)
+    if (!cached && useStore.getState().autoStems) queueSeparation(track.id, { urgent: false })
     const { bpm, firstBeat, confidence, key, scale, keyStrength } = await analyzeBpm(buffer)
     updateTrack(track.id, {
       ...(keyOnly ? {} : { bpm, firstBeat, bpmConfidence: confidence }),
@@ -827,10 +828,10 @@ export function setStemVolume(deckIndex: number, stemIndex: number, volume: numb
 }
 
 /**
- * Sequential separation queue: stem splitting saturates the CPU, so newly
- * added tracks are processed one at a time in the background.
+ * Sequential separation queue (store.stemQueue): stem splitting saturates the
+ * CPU, so tracks are split one at a time. Auto-stems queues in the background;
+ * a track you ask for jumps the queue.
  */
-const stemQueue: string[] = []
 let queueRunning = false
 
 /** Splitting this track again would add stems it lacks (see stemsOutdated). */
@@ -839,15 +840,24 @@ function trackStemsOutdated(track: TrackInfo): boolean {
   return track.stems !== null && stemsOutdated(track.stems, stemModels[selectedModel]?.stems ?? 0, splitVocals)
 }
 
-export function queueSeparation(trackId: string): void {
-  if (!useStore.getState().stemEngine.available) {
+/** Queue a track for splitting. Clicks are urgent and go to the front; auto-stems
+ *  passes `urgent: false` so a library-wide backlog never buries a click. */
+export function queueSeparation(trackId: string, { urgent = true } = {}): void {
+  const { stemEngine, library, stemQueue } = useStore.getState()
+  if (!stemEngine.available) {
     showToast('Stem engine not found — install audio-separator (see README)')
     return
   }
-  if (stemQueue.includes(trackId)) return
-  stemQueue.push(trackId)
-  if (queueRunning && stemQueue.length > 0) {
-    showToast(`Queued for stem splitting (${stemQueue.length} waiting — one runs at a time)`)
+  const track = library.find((t) => t.id === trackId)
+  if (!track) return
+  if (track.separating) {
+    if (urgent) showToast(`Already splitting ${track.name}`)
+    return
+  }
+  useStore.setState({ stemQueue: enqueue(stemQueue, trackId, urgent) })
+  const current = library.find((t) => t.separating)
+  if (urgent && current) {
+    showToast(`${track.name} is next, after ${current.name} finishes`)
   }
   void processStemQueue()
 }
@@ -856,8 +866,10 @@ async function processStemQueue(): Promise<void> {
   if (queueRunning) return
   queueRunning = true
   try {
-    while (stemQueue.length > 0) {
-      const trackId = stemQueue.shift()!
+    for (;;) {
+      const [trackId, ...rest] = useStore.getState().stemQueue
+      if (trackId === undefined) break
+      useStore.setState({ stemQueue: rest })
       const track = useStore.getState().library.find((t) => t.id === trackId)
       if (!track || track.separating || (track.stems && !trackStemsOutdated(track))) continue
       await separateTrack(trackId)
