@@ -120,6 +120,8 @@ export interface AppState {
   autoStems: boolean
   /** Split the vocal stem into lead and backing vocals after separating. */
   splitVocals: boolean
+  /** Track ids waiting to be split, next first (the one splitting isn't here). */
+  stemQueue: string[]
   library: TrackInfo[]
   folders: Folder[]
   /** Selected crate id, RECORDINGS_VIEW, or null for "All Tracks". */
@@ -191,6 +193,7 @@ export const useStore = create<AppState>(() => ({
   selectedModel: 'BS-Roformer-SW.ckpt',
   autoStems: true,
   splitVocals: true,
+  stemQueue: [],
   library: [],
   folders: [],
   activeFolderId: null,
