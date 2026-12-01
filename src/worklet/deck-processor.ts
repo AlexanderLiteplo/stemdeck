@@ -2,16 +2,19 @@
  * Deck playback processor. One instance per deck.
  *
  * Two playback paths:
- *  - Vinyl mode: direct linear-interpolation resampling. The tempo fader
- *    changes speed AND pitch together, like a turntable.
- *  - Keylock mode: SoundTouch time-stretch. Tempo and pitch (semitones)
- *    are independent, at the cost of slight latency and stretch artifacts.
+ *  - Direct: linear-interpolation resampling. The tempo fader changes speed
+ *    AND pitch together, like a turntable. Also used under keylock while
+ *    tempo is 0% and key shift 0, where it plays the track bit for bit.
+ *  - Stretch (keylock with tempo or key changed): Signalsmith Stretch, so
+ *    tempo and pitch are independent. The read heads run ahead of what's
+ *    heard by the stretcher's latency, so timing stays sample-accurate.
+ * Switching between them crossfades over one block.
  *
- * A "track" is 1–4 stems (full mix, or vocals/drums/bass/other). Stems are
- * mixed with per-stem gains before hitting the output, so stem toggles work
- * identically in both playback paths.
+ * A "track" is 1–9 stems. Stems are mixed with per-stem gains before hitting
+ * the output, so stem toggles work identically in both paths.
  */
-import { SimpleFilter, SoundTouch, type SoundTouchSource } from 'soundtouchjs'
+import factory from 'virtual:signalsmith-core'
+import { KeylockStretch } from './keylock-stretch'
 
 interface Stem {
   l: Float32Array
@@ -58,9 +61,9 @@ class DeckProcessor extends AudioWorkletProcessor {
   private stems: Stem[] = []
   private length = 0
   private playing = false
-  /** Source read head. In keylock mode this feeds SoundTouch and runs AHEAD of the audio. */
+  /** Source read head. While stretching it runs AHEAD of the audio by the stretch latency. */
   private position = 0
-  /** Independent read head for the lazily-created vocal SoundTouch pipeline. */
+  /** Read head for the vocal stretch pipeline (vocal routed to autotune). */
   private positionVocal = 0
   /** Source time of the audio actually being emitted — what the UI should show. */
   private reportPos = 0
@@ -76,17 +79,31 @@ class DeckProcessor extends AudioWorkletProcessor {
   private loopStart = 0
   private loopEnd = 0
 
-  private st: SoundTouch | null = null
-  private filter: SimpleFilter | null = null
-  private stVocal: SoundTouch | null = null
-  private filterVocal: SimpleFilter | null = null
-  private stBuffer = new Float32Array(128 * 2)
-  private stBufferVocal = new Float32Array(128 * 2)
+  /** Null until the WASM loads; keylock plays direct until then. */
+  private stretch: KeylockStretch | null = null
+  private stretchVocal: KeylockStretch | null = null
+  /** Whether the last block went through the stretcher. */
+  private stretching = false
+  /** The read heads must be re-placed ahead of the audible position. */
+  private needsPrime = true
+  /** Source samples owed to each read head: fractional tempo steps, plus the
+   *  lead change when tempo moves (the lead is part input, part output latency). */
+  private owed = 0
+  private owedVocal = 0
+  private fade = [new Float32Array(128), new Float32Array(128), new Float32Array(128), new Float32Array(128)]
   private blockCounter = 0
+  /** Resolves once the stretcher is loaded (or failed to; keylock then plays direct). */
+  readonly ready: Promise<void>
 
   constructor() {
     super()
     this.port.onmessage = (e: MessageEvent<InMessage>) => this.handleMessage(e.data)
+    this.ready = Promise.all([factory(), factory()])
+      .then(([main, vocal]) => {
+        this.stretch = new KeylockStretch(main, sampleRate)
+        this.stretchVocal = new KeylockStretch(vocal, sampleRate)
+      })
+      .catch(() => undefined)
   }
 
   private handleMessage(msg: InMessage): void {
@@ -95,7 +112,6 @@ class DeckProcessor extends AudioWorkletProcessor {
         this.stems = msg.stems
         this.length = msg.stems.length > 0 ? msg.stems[0].l.length : 0
         this.position = 0
-        this.syncVocalPosition()
         this.reportPos = 0
         this.playing = false
         // A new track starts with every stem audible — otherwise stems muted
@@ -109,7 +125,6 @@ class DeckProcessor extends AudioWorkletProcessor {
         this.length = 0
         this.playing = false
         this.position = 0
-        this.syncVocalPosition()
         this.reportPos = 0
         this.resetStemGains()
         this.resetStretch()
@@ -123,7 +138,6 @@ class DeckProcessor extends AudioWorkletProcessor {
         break
       case 'seek':
         this.position = Math.max(0, Math.min(msg.frames, this.length - 1))
-        this.syncVocalPosition()
         this.reportPos = this.position
         this.resetStretch()
         this.postPosition(true)
@@ -133,7 +147,6 @@ class DeckProcessor extends AudioWorkletProcessor {
       // Based on the AUDIBLE position, which in keylock lags the read head.
       case 'jumpBy':
         this.position = Math.max(0, Math.min(this.reportPos + msg.frames, this.length - 1))
-        this.syncVocalPosition()
         this.reportPos = this.position
         this.resetStretch()
         this.postPosition(true)
@@ -146,31 +159,28 @@ class DeckProcessor extends AudioWorkletProcessor {
           this.loopEnd = msg.loop.end
         }
         this.position = Math.max(0, Math.min(msg.target + into, this.length - 1))
-        this.syncVocalPosition()
         this.reportPos = this.position
         this.resetStretch()
         this.postPosition(true)
         break
       }
       case 'tempo':
-        if (this.vocalRoute && this.keylock) {
-          // SoundTouch source positions are in source samples. Keep the vocal
-          // head's latency lead correct when tempo changes without rebuilding
-          // either already-buffered pipeline.
-          this.positionVocal += this.vocalLeadSamples * (msg.value - this.tempo)
+        if (this.stretching && this.stretch) {
+          // The lead grows with tempo; feed the difference over the next block
+          // rather than jumping the read heads.
+          const change = this.stretch.lead(msg.value) - this.stretch.lead(this.tempo)
+          this.owed += change
+          this.owedVocal += change + this.vocalLeadSamples * (msg.value - this.tempo)
         }
         this.tempo = msg.value
-        this.updateStretchParams()
         break
       case 'pitch':
         this.pitchSemitones = msg.semitones
-        this.updateStretchParams()
         break
       case 'keylock':
         this.keylock = msg.enabled
         // Continue from what the listener is hearing, not the read head
         this.position = this.reportPos
-        this.syncVocalPosition()
         this.resetStretch()
         break
       case 'vocalRoute':
@@ -183,15 +193,13 @@ class DeckProcessor extends AudioWorkletProcessor {
           this.vocalRoute = msg.enabled
           this.vocalLeadSamples = nextLeadSamples
           if (!routeChanged && !leadChanged) break
-          // SoundTouch may already have queued audio from the old routing.
-          // Rebuild from the audible point so both new pipelines start aligned.
-          if (this.keylock) {
+          // The stretcher may hold audio from the old routing: rebuild from
+          // the audible point so both pipelines start aligned. (The direct
+          // path reads the vocal ahead on the fly.)
+          if (this.stretching) {
             this.position = this.reportPos
             this.resetStretch()
           }
-          // Re-apply the read-ahead in both modes: the lead only exists while
-          // the route is on, so it has to be added and removed with it.
-          this.syncVocalPosition()
         }
         break
       case 'stemGain':
@@ -211,101 +219,124 @@ class DeckProcessor extends AudioWorkletProcessor {
     this.smoothedGains = new Array<number>(this.stems.length).fill(1)
   }
 
-  /**
-   * Park the vocal read head AHEAD of the main one by exactly the latency the
-   * autotune path will add, so the corrected vocal lands back in time with the
-   * rest of the mix. The lead is in source samples, so it scales with tempo.
-   */
-  private syncVocalPosition(): void {
-    const lead = this.vocalRoute ? this.vocalLeadSamples * this.tempo : 0
-    this.positionVocal = this.position + lead
-  }
-
+  /** Re-place the read heads from the audible position before the next stretched block. */
   private resetStretch(): void {
-    this.st = null
-    this.filter = null
-    this.stVocal = null
-    this.filterVocal = null
+    this.needsPrime = true
   }
 
-  private updateStretchParams(): void {
-    if (this.st) {
-      this.st.tempo = this.tempo
-      this.st.pitchSemitones = this.pitchSemitones
-    }
-    if (this.stVocal) {
-      this.stVocal.tempo = this.tempo
-      this.stVocal.pitchSemitones = this.pitchSemitones
-    }
+  /** Keylock needs the stretcher only when tempo or key actually differ. */
+  private wantsStretch(): boolean {
+    return this.keylock && this.stretch !== null && (Math.abs(this.tempo - 1) > 1e-9 || this.pitchSemitones !== 0)
   }
 
-  private ensureStretch(): SimpleFilter {
-    if (this.filter && this.st) return this.filter
-    const st = new SoundTouch()
-    st.tempo = this.tempo
-    st.pitchSemitones = this.pitchSemitones
-    // The source is consumed at natural speed; SoundTouch handles tempo.
-    // We track position ourselves (in this.position) so loops can wrap.
-    const source: SoundTouchSource = {
-      extract: (target, numFrames) => {
-        let written = 0
-        while (written < numFrames) {
-          if (this.loopEnabled && this.position >= this.loopEnd && this.loopEnd > this.loopStart) {
-            this.position = this.loopStart + (this.position - this.loopEnd)
-          }
-          const pos = Math.floor(this.position)
-          if (pos >= this.length) break
-          let l = 0
-          let r = 0
-          const firstStem = this.vocalRoute && this.stems.length > 1 ? 1 : 0
-          for (let s = firstStem; s < this.stems.length; s++) {
-            const g = this.smoothGain(s)
-            l += this.stems[s].l[pos] * g
-            r += this.stems[s].r[pos] * g
-          }
-          target[written * 2] = l
-          target[written * 2 + 1] = r
-          this.position += 1
-          written++
+  private wrapLoop(pos: number): number {
+    if (this.loopEnabled && this.loopEnd > this.loopStart) {
+      while (pos >= this.loopEnd) pos = this.loopStart + (pos - this.loopEnd)
+    }
+    return pos
+  }
+
+  /**
+   * Mix `count` consecutive source samples from `pos` into dst, wrapping with
+   * the loop when `advance` (priming reads history straight). `which` picks
+   * the vocal stem, the rest, or every stem. Returns the position after.
+   */
+  private readMix(
+    dstL: Float32Array,
+    dstR: Float32Array,
+    count: number,
+    pos: number,
+    which: 'all' | 'rest' | 'vocal',
+    advance: boolean
+  ): number {
+    const first = which === 'rest' ? 1 : 0
+    const last = which === 'vocal' ? 0 : this.stems.length - 1
+    for (let i = 0; i < count; i++) {
+      if (advance) pos = this.wrapLoop(pos)
+      const p = Math.floor(pos)
+      let l = 0
+      let r = 0
+      if (p >= 0 && p < this.length) {
+        for (let s = first; s <= last; s++) {
+          const g = advance ? this.smoothGain(s) : this.smoothedGains[s]
+          l += this.stems[s].l[p] * g
+          r += this.stems[s].r[p] * g
         }
-        return written
       }
+      dstL[i] = l
+      dstR[i] = r
+      pos += 1
     }
-    this.st = st
-    this.filter = new SimpleFilter(source, st)
-    return this.filter
+    return pos
   }
 
-  private ensureVocalStretch(): SimpleFilter {
-    if (this.filterVocal && this.stVocal) return this.filterVocal
-    const st = new SoundTouch()
-    st.tempo = this.tempo
-    st.pitchSemitones = this.pitchSemitones
-    const source: SoundTouchSource = {
-      extract: (target, numFrames) => {
-        let written = 0
-        while (written < numFrames) {
-          if (
-            this.loopEnabled &&
-            this.positionVocal >= this.loopEnd &&
-            this.loopEnd > this.loopStart
-          ) {
-            this.positionVocal = this.loopStart + (this.positionVocal - this.loopEnd)
-          }
-          const pos = Math.floor(this.positionVocal)
-          if (pos >= this.length) break
-          const g = this.smoothGain(0)
-          target[written * 2] = this.stems[0].l[pos] * g
-          target[written * 2 + 1] = this.stems[0].r[pos] * g
-          this.positionVocal += 1
-          written++
-        }
-        return written
-      }
+  /** Start a stretcher with the history up to `head`, so its output is valid
+   *  straight away. Returns the read head. */
+  private primeAt(stretch: KeylockStretch, head: number, which: 'all' | 'rest' | 'vocal'): number {
+    const [inL, inR] = stretch.inputs()
+    this.readMix(inL, inR, stretch.primeLength, head - stretch.primeLength, which, false)
+    stretch.prime(this.tempo, this.pitchSemitones)
+    return this.wrapLoop(head)
+  }
+
+  private prime(): void {
+    const audible = this.reportPos
+    const routeVocals = this.vocalRoute && this.stems.length > 1
+    const main = this.stretch!
+    this.position = this.primeAt(main, audible + main.lead(this.tempo), routeVocals ? 'rest' : 'all')
+    if (routeVocals) {
+      const vocal = this.stretchVocal!
+      const head = audible + this.vocalLeadSamples * this.tempo + vocal.lead(this.tempo)
+      this.positionVocal = this.primeAt(vocal, head, 'vocal')
     }
-    this.stVocal = st
-    this.filterVocal = new SimpleFilter(source, st)
-    return this.filterVocal
+    this.owed = 0
+    this.owedVocal = 0
+    this.needsPrime = false
+  }
+
+  /** Whole source samples to feed a stretcher this block, and what's still owed. */
+  private takeInput(owed: number, frames: number, max: number): [number, number] {
+    const due = owed + frames * this.tempo
+    const take = Math.max(0, Math.min(max, Math.floor(due)))
+    return [take, due - take]
+  }
+
+  /** Stretched block. Returns false when the track ended. `probe` renders a
+   *  block for a crossfade without ending the track. */
+  private renderStretch(
+    left: Float32Array,
+    right: Float32Array,
+    vocalLeft: Float32Array,
+    vocalRight: Float32Array,
+    frames: number,
+    probe: boolean
+  ): boolean {
+    if (this.needsPrime) this.prime()
+    const routeVocals = this.vocalRoute && this.stems.length > 1
+    const main = this.stretch!
+    let take: number
+    ;[take, this.owed] = this.takeInput(this.owed, frames, main.maxInput)
+    const [inL, inR] = main.inputs()
+    this.position = this.readMix(inL, inR, take, this.position, routeVocals ? 'rest' : 'all', true)
+    main.process(take, frames, this.pitchSemitones, left, right)
+    if (routeVocals) {
+      const vocal = this.stretchVocal!
+      ;[take, this.owedVocal] = this.takeInput(this.owedVocal, frames, vocal.maxInput)
+      const [vL, vR] = vocal.inputs()
+      this.positionVocal = this.readMix(vL, vR, take, this.positionVocal, 'vocal', true)
+      vocal.process(take, frames, this.pitchSemitones, vocalLeft, vocalRight)
+    }
+    const advanced = this.wrapLoop(this.reportPos + frames * this.tempo)
+    if (advanced >= this.length - 1) {
+      left.fill(0)
+      right.fill(0)
+      vocalLeft.fill(0)
+      vocalRight.fill(0)
+      if (!probe) this.ended()
+      return false
+    }
+    this.reportPos = advanced
+    return true
   }
 
   private smoothGain(stemIndex: number): number {
@@ -327,7 +358,6 @@ class DeckProcessor extends AudioWorkletProcessor {
   private ended(): void {
     this.playing = false
     this.position = this.length > 0 ? this.length - 1 : 0
-    this.syncVocalPosition()
     this.reportPos = this.position
     this.port.postMessage({ type: 'ended' })
     this.postPosition(true)
@@ -341,7 +371,6 @@ class DeckProcessor extends AudioWorkletProcessor {
     const vocalLeft = vocalOut[0]
     const vocalRight = vocalOut.length > 1 ? vocalOut[1] : vocalOut[0]
     const numFrames = left.length
-    const routeVocals = this.vocalRoute && this.stems.length > 1
 
     vocalLeft.fill(0)
     vocalRight.fill(0)
@@ -352,85 +381,112 @@ class DeckProcessor extends AudioWorkletProcessor {
       return true
     }
 
-    if (this.keylock) {
-      const filter = this.ensureStretch()
-      if (this.stBuffer.length < numFrames * 2) this.stBuffer = new Float32Array(numFrames * 2)
-      const got = filter.extract(this.stBuffer, numFrames)
-      for (let i = 0; i < got; i++) {
-        left[i] = this.stBuffer[i * 2]
-        right[i] = this.stBuffer[i * 2 + 1]
-      }
-      for (let i = got; i < numFrames; i++) {
-        left[i] = 0
-        right[i] = 0
-      }
-      if (routeVocals) {
-        const vocalFilter = this.ensureVocalStretch()
-        if (this.stBufferVocal.length < numFrames * 2) {
-          this.stBufferVocal = new Float32Array(numFrames * 2)
-        }
-        const vocalGot = vocalFilter.extract(this.stBufferVocal, numFrames)
-        for (let i = 0; i < vocalGot; i++) {
-          vocalLeft[i] = this.stBufferVocal[i * 2]
-          vocalRight[i] = this.stBufferVocal[i * 2 + 1]
-        }
-      }
-      // Advance the audible position by the source consumed per emitted
-      // frame (= tempo), wrapping with the loop like the read head does.
-      let advanced = this.reportPos + got * this.tempo
-      if (this.loopEnabled && this.loopEnd > this.loopStart) {
-        while (advanced >= this.loopEnd) advanced -= this.loopEnd - this.loopStart
-      }
-      this.reportPos = Math.min(advanced, this.length - 1)
-      if (got === 0) this.ended()
+    const wants = this.wantsStretch()
+    if (wants === this.stretching) {
+      if (wants) this.renderStretch(left, right, vocalLeft, vocalRight, numFrames, false)
+      else this.renderDirect(left, right, vocalLeft, vocalRight, numFrames, false)
     } else {
-      const rate = this.tempo
-      for (let i = 0; i < numFrames; i++) {
-        if (this.loopEnabled && this.position >= this.loopEnd && this.loopEnd > this.loopStart) {
-          this.position = this.loopStart + (this.position - this.loopEnd)
-        }
-        if (this.position >= this.length - 1) {
-          for (let j = i; j < numFrames; j++) {
-            left[j] = 0
-            right[j] = 0
-          }
-          this.ended()
-          return true
-        }
-        const pos = Math.floor(this.position)
-        const frac = this.position - pos
-        let l = 0
-        let r = 0
-        for (let s = 0; s < this.stems.length; s++) {
-          const g = this.smoothGain(s)
-          const sl = this.stems[s].l
-          const sr = this.stems[s].r
-          if (routeVocals && s === 0) {
-            // Read the vocal ahead by the autotune latency so the corrected
-            // vocal comes back out in time with the rest of the mix.
-            let vp = this.position + this.vocalLeadSamples * rate
-            if (this.loopEnabled && this.loopEnd > this.loopStart) {
-              while (vp >= this.loopEnd) vp -= this.loopEnd - this.loopStart
-            }
-            if (vp < this.length - 1) {
-              const vpi = Math.floor(vp)
-              const vfrac = vp - vpi
-              vocalLeft[i] = (sl[vpi] + (sl[vpi + 1] - sl[vpi]) * vfrac) * g
-              vocalRight[i] = (sr[vpi] + (sr[vpi + 1] - sr[vpi]) * vfrac) * g
-            }
-          } else {
-            l += (sl[pos] + (sl[pos + 1] - sl[pos]) * frac) * g
-            r += (sr[pos] + (sr[pos + 1] - sr[pos]) * frac) * g
-          }
-        }
-        left[i] = l
-        right[i] = r
-        this.position += rate
-      }
-      this.reportPos = this.position
+      this.switchPath(wants, left, right, vocalLeft, vocalRight, numFrames)
     }
-
     this.postPosition()
+    return true
+  }
+
+  /**
+   * Change between direct and stretched playback without a click: render the
+   * old path one block ahead (then undo its effect on the play position),
+   * render the new path from the same point, and crossfade between them.
+   */
+  private switchPath(
+    stretch: boolean,
+    left: Float32Array,
+    right: Float32Array,
+    vocalLeft: Float32Array,
+    vocalRight: Float32Array,
+    frames: number
+  ): void {
+    if (this.fade[0].length < frames) this.fade = this.fade.map(() => new Float32Array(frames))
+    const [oldL, oldR, oldVL, oldVR] = this.fade.map((b) => b.subarray(0, frames))
+    oldVL.fill(0)
+    oldVR.fill(0)
+    const audible = this.reportPos
+    const gains = this.smoothedGains.slice()
+    if (this.stretching) this.renderStretch(oldL, oldR, oldVL, oldVR, frames, true)
+    else this.renderDirect(oldL, oldR, oldVL, oldVR, frames, true)
+    this.reportPos = audible
+    this.position = audible
+    this.smoothedGains = gains
+
+    this.stretching = stretch
+    if (stretch) this.needsPrime = true
+    const playing = stretch
+      ? this.renderStretch(left, right, vocalLeft, vocalRight, frames, false)
+      : this.renderDirect(left, right, vocalLeft, vocalRight, frames, false)
+    if (!playing) return
+    for (let i = 0; i < frames; i++) {
+      const t = (i + 1) / frames
+      left[i] = oldL[i] + (left[i] - oldL[i]) * t
+      right[i] = oldR[i] + (right[i] - oldR[i]) * t
+      vocalLeft[i] = oldVL[i] + (vocalLeft[i] - oldVL[i]) * t
+      vocalRight[i] = oldVR[i] + (vocalRight[i] - oldVR[i]) * t
+    }
+  }
+
+  /** Direct (turntable-style) block. Returns false when the track ended.
+   *  `probe` renders a block for a crossfade without ending the track. */
+  private renderDirect(
+    left: Float32Array,
+    right: Float32Array,
+    vocalLeft: Float32Array,
+    vocalRight: Float32Array,
+    numFrames: number,
+    probe: boolean
+  ): boolean {
+    const routeVocals = this.vocalRoute && this.stems.length > 1
+    const rate = this.tempo
+    for (let i = 0; i < numFrames; i++) {
+      if (this.loopEnabled && this.position >= this.loopEnd && this.loopEnd > this.loopStart) {
+        this.position = this.loopStart + (this.position - this.loopEnd)
+      }
+      if (this.position >= this.length - 1) {
+        for (let j = i; j < numFrames; j++) {
+          left[j] = 0
+          right[j] = 0
+        }
+        if (!probe) this.ended()
+        return false
+      }
+      const pos = Math.floor(this.position)
+      const frac = this.position - pos
+      let l = 0
+      let r = 0
+      for (let s = 0; s < this.stems.length; s++) {
+        const g = this.smoothGain(s)
+        const sl = this.stems[s].l
+        const sr = this.stems[s].r
+        if (routeVocals && s === 0) {
+          // Read the vocal ahead by the autotune latency so the corrected
+          // vocal comes back out in time with the rest of the mix.
+          let vp = this.position + this.vocalLeadSamples * rate
+          if (this.loopEnabled && this.loopEnd > this.loopStart) {
+            while (vp >= this.loopEnd) vp -= this.loopEnd - this.loopStart
+          }
+          if (vp < this.length - 1) {
+            const vpi = Math.floor(vp)
+            const vfrac = vp - vpi
+            vocalLeft[i] = (sl[vpi] + (sl[vpi + 1] - sl[vpi]) * vfrac) * g
+            vocalRight[i] = (sr[vpi] + (sr[vpi + 1] - sr[vpi]) * vfrac) * g
+          }
+        } else {
+          l += (sl[pos] + (sl[pos + 1] - sl[pos]) * frac) * g
+          r += (sr[pos] + (sr[pos + 1] - sr[pos]) * frac) * g
+        }
+      }
+      left[i] = l
+      right[i] = r
+      this.position += rate
+    }
+    this.reportPos = this.position
     return true
   }
 }

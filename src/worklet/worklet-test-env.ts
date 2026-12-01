@@ -5,6 +5,8 @@
 type ProcessorClass = new () => {
   port: { onmessage: ((e: { data: unknown }) => void) | null }
   process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean
+  /** deck-processor: resolves once its stretcher has loaded */
+  ready?: Promise<void>
 }
 
 export const registered: { processor?: ProcessorClass } = {}
