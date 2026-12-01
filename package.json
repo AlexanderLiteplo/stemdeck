@@ -10,12 +10,12 @@
     "url": "https://github.com/AlexanderLiteplo/stemdeck.git"
   },
   "scripts": {
-    "build:worklet": "esbuild src/worklet/deck-processor.ts --bundle --format=iife --outfile=src/renderer/public/worklets/deck-processor.js && esbuild src/worklet/autotune-processor.ts --bundle --format=iife --outfile=src/renderer/public/worklets/autotune-processor.js && esbuild src/worklet/crush-processor.ts --bundle --format=iife --outfile=src/renderer/public/worklets/crush-processor.js",
+    "build:worklet": "node scripts/build-worklets.mjs",
     "dev": "npm run build:worklet && electron-vite dev",
     "build": "npm run build:worklet && electron-vite build",
     "start": "npm run build && electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
-    "test": "esbuild src/renderer/src/studio/clips.test.ts src/renderer/src/studio/templates.test.ts src/renderer/src/studio/drumsynth.test.ts src/main/separator-log.test.ts src/main/stem-files.test.ts src/renderer/src/stem-layout.test.ts src/worklet/deck-processor.test.ts src/renderer/src/camelot.test.ts src/renderer/src/stem-queue.test.ts --bundle --platform=node --format=esm --outdir=out/test --entry-names=[name] --out-extension:.js=.mjs --log-level=warning && node out/test/clips.test.mjs && node out/test/templates.test.mjs && node out/test/drumsynth.test.mjs && node out/test/separator-log.test.mjs && node out/test/stem-files.test.mjs && node out/test/stem-layout.test.mjs && node out/test/deck-processor.test.mjs && node out/test/camelot.test.mjs && node out/test/stem-queue.test.mjs && node scripts/check-samples.mjs",
+    "test": "node scripts/test.mjs",
     "icon": "electron scripts/make-icon.cjs",
     "dist": "npm run build && electron-builder --mac"
   },
@@ -43,7 +43,6 @@
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "signalsmith-stretch": "1.3.2",
-    "soundtouchjs": "^0.3.0",
     "zustand": "^5.0.14"
   },
   "devDependencies": {
