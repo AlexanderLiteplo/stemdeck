@@ -10,7 +10,7 @@ import {
 } from 'electron'
 import { promises as fs, existsSync } from 'fs'
 import path from 'path'
-import { findSeparatorBin, getCachedStems, separateStems, STEM_MODELS } from './stems'
+import { DEFAULT_STEM_MODEL, findSeparatorBin, getCachedStems, separateStems, STEM_MODELS } from './stems'
 import { subprocessEnv } from './env'
 import { checkYoutube, downloadYoutubeAudio, findFfmpeg } from './youtube'
 import { execFile } from 'child_process'
@@ -68,7 +68,7 @@ function registerIpc(): void {
     return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
   })
 
-  ipcMain.handle('stems:models', () => STEM_MODELS)
+  ipcMain.handle('stems:models', () => ({ models: STEM_MODELS, defaultModel: DEFAULT_STEM_MODEL }))
 
   ipcMain.handle('stems:check', async () => {
     const bin = await findSeparatorBin()
@@ -79,9 +79,10 @@ function registerIpc(): void {
     getCachedStems(trackPath, model)
   )
 
-  ipcMain.handle('stems:separate', (event, trackPath: string, model: string) =>
+  ipcMain.handle('stems:separate', (event, trackPath: string, model: string, splitVocals: boolean) =>
     separateStems(trackPath, {
       model,
+      splitVocals,
       onProgress: (line) => {
         if (!event.sender.isDestroyed()) {
           event.sender.send('stems:progress', { trackPath, line })

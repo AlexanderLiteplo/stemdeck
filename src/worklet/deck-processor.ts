@@ -69,8 +69,9 @@ class DeckProcessor extends AudioWorkletProcessor {
   private keylock = false
   private vocalRoute = false
   private vocalLeadSamples = 0
-  private stemGains = [1, 1, 1, 1]
-  private smoothedGains = [1, 1, 1, 1]
+  /** One entry per loaded stem; sized on load (a track can have up to 9). */
+  private stemGains: number[] = []
+  private smoothedGains: number[] = []
   private loopEnabled = false
   private loopStart = 0
   private loopEnd = 0
@@ -194,7 +195,7 @@ class DeckProcessor extends AudioWorkletProcessor {
         }
         break
       case 'stemGain':
-        if (msg.index >= 0 && msg.index < 4) this.stemGains[msg.index] = msg.value
+        if (msg.index >= 0 && msg.index < this.stemGains.length) this.stemGains[msg.index] = msg.value
         break
       case 'loop':
         this.loopEnabled = msg.enabled
@@ -204,10 +205,10 @@ class DeckProcessor extends AudioWorkletProcessor {
     }
   }
 
-  /** Snap every stem back to unity — no ramp, the deck is silent at this point. */
+  /** Snap every loaded stem back to unity — no ramp, the deck is silent at this point. */
   private resetStemGains(): void {
-    this.stemGains.fill(1)
-    this.smoothedGains.fill(1)
+    this.stemGains = new Array<number>(this.stems.length).fill(1)
+    this.smoothedGains = new Array<number>(this.stems.length).fill(1)
   }
 
   /**

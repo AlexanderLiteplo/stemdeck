@@ -1,11 +1,32 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 
+/** Paths to a track's stem files. Lead and backing exist when the vocal stem
+ *  was split; guitar and piano come from the 6-stem model. */
 export interface StemPaths {
+  lead?: string
   vocals?: string
+  backing?: string
   drums?: string
   bass?: string
+  guitar?: string
+  piano?: string
   other?: string
   instrumental?: string
+}
+
+export interface StemModelInfo {
+  label: string
+  stems: number
+}
+
+export interface StemModelList {
+  models: Record<string, StemModelInfo>
+  defaultModel: string
+}
+
+export interface SeparationOutcome {
+  stems: StemPaths
+  warning?: string
 }
 
 export interface StemProgressEvent {
@@ -17,14 +38,14 @@ const api = {
   openAudioDialog: (): Promise<string[]> => ipcRenderer.invoke('dialog:open-audio'),
   readFile: (filePath: string): Promise<ArrayBuffer> => ipcRenderer.invoke('file:read', filePath),
   getPathForFile: (file: File): string => webUtils.getPathForFile(file),
-  stemModels: (): Promise<Record<string, { label: string; stems: number }>> =>
+  stemModels: (): Promise<StemModelList> =>
     ipcRenderer.invoke('stems:models'),
   checkStemEngine: (): Promise<{ available: boolean; bin: string | null }> =>
     ipcRenderer.invoke('stems:check'),
   getCachedStems: (trackPath: string, model: string): Promise<StemPaths | null> =>
     ipcRenderer.invoke('stems:cached', trackPath, model),
-  separateStems: (trackPath: string, model: string): Promise<StemPaths> =>
-    ipcRenderer.invoke('stems:separate', trackPath, model),
+  separateStems: (trackPath: string, model: string, splitVocals: boolean): Promise<SeparationOutcome> =>
+    ipcRenderer.invoke('stems:separate', trackPath, model, splitVocals),
   onStemProgress: (callback: (event: StemProgressEvent) => void): (() => void) => {
     const listener = (_e: Electron.IpcRendererEvent, payload: StemProgressEvent): void =>
       callback(payload)

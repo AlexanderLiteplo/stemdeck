@@ -497,6 +497,8 @@ button:disabled {
 }
 
 .stem-btn {
+  /* Equal widths keep the faders in columns when 5–7 stems wrap onto rows. */
+  min-width: 78px;
   padding: 5px 8px;
   font-size: 10px;
   font-weight: 800;
@@ -863,6 +865,10 @@ button:disabled {
 .stems-badge {
   color: var(--green);
   font-size: 11px;
+}
+
+.stems-badge + .mini-btn {
+  margin-left: 8px;
 }
 
 .stems-badge.working {

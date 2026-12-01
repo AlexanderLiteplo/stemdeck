@@ -20,7 +20,8 @@ import {
   type TrackInfo
 } from './state/store'
 import { ReelRecorder } from './video/reel'
-import type { PersistedFolder, PersistedLibrary, PersistedTrack, StemPaths } from './types'
+import type { PersistedFolder, PersistedLibrary, PersistedTrack } from './types'
+import { deckStems, stemsOutdated } from './stem-layout'
 
 /** Waveform peak data lives outside the store (too big for React state). */
 export const trackPeaks = new Map<string, WaveformPeaks>()
@@ -62,10 +63,14 @@ async function initAppOnce(): Promise<void> {
   ])
   useStore.setState({
     engineReady: true,
-    stemModels: models,
+    stemModels: models.models,
+    selectedModel: models.defaultModel,
     stemEngine: { ...stemEngine, checked: true }
   })
   await restoreLibrary()
+  if (!(useStore.getState().selectedModel in models.models)) {
+    useStore.setState({ selectedModel: models.defaultModel })
+  }
   void migrateStaleAnalyses()
   // Pick up tracks that never got stems (added while the engine was
   // missing, or interrupted mid-split by an app quit)
@@ -158,7 +163,9 @@ export async function saveLibrary(): Promise<void> {
   const data: PersistedLibrary = {
     version: 1,
     selectedModel,
+    stemModelV: 2,
     autoStems: useStore.getState().autoStems,
+    splitVocals: useStore.getState().splitVocals,
     tracks,
     folders: persistedFolders
   }
@@ -228,8 +235,14 @@ async function restoreLibrary(): Promise<void> {
   useStore.setState({
     library: tracks,
     folders,
-    selectedModel: data.selectedModel || useStore.getState().selectedModel,
-    autoStems: data.autoStems ?? true
+    // Libraries saved before the 6-stem model kept the old Demucs default;
+    // move them to the new default once, and respect any later choice.
+    selectedModel:
+      data.selectedModel && (data.stemModelV === 2 || data.selectedModel !== 'htdemucs_ft.yaml')
+        ? data.selectedModel
+        : useStore.getState().selectedModel,
+    autoStems: data.autoStems ?? true,
+    splitVocals: data.splitVocals ?? true
   })
 }
 
@@ -447,13 +460,10 @@ export async function loadTrackToDeck(deckIndex: number, trackId: string): Promi
   try {
     let stems: LoadedStem[]
     if (withStems && track.stems) {
-      const entries = (['vocals', 'drums', 'bass', 'other', 'instrumental'] as const)
-        .filter((k) => track.stems![k])
-        .map((k) => ({ name: k, path: track.stems![k]! }))
       stems = await Promise.all(
-        entries.map(async ({ name, path }) => {
+        deckStems(track.stems).map(async ({ name, path }) => {
           const data = await window.stemdeck.readFile(path)
-          return { name: name[0].toUpperCase() + name.slice(1), buffer: await engine.decode(data) }
+          return { name, buffer: await engine.decode(data) }
         })
       )
     } else {
@@ -794,6 +804,12 @@ export function setStemVolume(deckIndex: number, stemIndex: number, volume: numb
 const stemQueue: string[] = []
 let queueRunning = false
 
+/** Splitting this track again would add stems it lacks (see stemsOutdated). */
+function trackStemsOutdated(track: TrackInfo): boolean {
+  const { stemModels, selectedModel, splitVocals } = useStore.getState()
+  return track.stems !== null && stemsOutdated(track.stems, stemModels[selectedModel]?.stems ?? 0, splitVocals)
+}
+
 export function queueSeparation(trackId: string): void {
   if (!useStore.getState().stemEngine.available) {
     showToast('Stem engine not found — install audio-separator (see README)')
@@ -814,7 +830,7 @@ async function processStemQueue(): Promise<void> {
     while (stemQueue.length > 0) {
       const trackId = stemQueue.shift()!
       const track = useStore.getState().library.find((t) => t.id === trackId)
-      if (!track || track.stems || track.separating) continue
+      if (!track || track.separating || (track.stems && !trackStemsOutdated(track))) continue
       await separateTrack(trackId)
     }
   } finally {
@@ -823,7 +839,7 @@ async function processStemQueue(): Promise<void> {
 }
 
 export async function separateTrack(trackId: string): Promise<void> {
-  const { library, selectedModel, stemEngine } = useStore.getState()
+  const { library, selectedModel, splitVocals, stemEngine } = useStore.getState()
   const track = library.find((t) => t.id === trackId)
   if (!track || track.separating) return
   if (!stemEngine.available) {
@@ -832,10 +848,10 @@ export async function separateTrack(trackId: string): Promise<void> {
   }
   updateTrack(trackId, { separating: true, stemStatus: 'Starting separation…' })
   try {
-    const stems: StemPaths = await window.stemdeck.separateStems(track.path, selectedModel)
+    const { stems, warning } = await window.stemdeck.separateStems(track.path, selectedModel, splitVocals)
     updateTrack(trackId, { separating: false, stems, stemStatus: '' })
     void saveLibrary()
-    showToast(`Stems ready for ${track.name}`)
+    showToast(warning ? `Stems ready for ${track.name}. ${warning}` : `Stems ready for ${track.name}`)
   } catch (err) {
     updateTrack(trackId, { separating: false, stemStatus: '' })
     showToast(`Separation failed: ${(err as Error).message}`)
