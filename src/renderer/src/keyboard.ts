@@ -16,14 +16,18 @@ import {
   chordUp,
   cycleTrack,
   hitPad,
-  movePlayhead,
   redo,
+  rewindToStart,
   saveSong,
+  saveSongAsCopy,
   setKeyMode,
   shiftKeyOctave,
   synthDown,
   synthUp,
+  toggleEditor,
+  toggleLibraryDrawer,
   togglePlay as toggleStudio,
+  toggleSmartControls,
   undo
 } from './studio/actions'
 import { selTrack, useStudio } from './studio/store'
@@ -77,11 +81,27 @@ function onKeyDown(e: KeyboardEvent): void {
   const studio = useStudio.getState()
 
   if (e.metaKey || e.ctrlKey) {
-    // Undo / redo for the song. Other ⌘ shortcuts belong to the timeline and the piano roll.
+    // Global Studio shortcuts. Other ⌘ shortcuts belong to the timeline and piano roll.
     if (studio.view !== 'studio' || e.altKey) return
     if (e.code === 'KeyS') {
       e.preventDefault()
-      saveSong()
+      if (e.shiftKey) saveSongAsCopy()
+      else saveSong()
+      return
+    }
+    if (e.code === 'Digit1') {
+      e.preventDefault()
+      toggleSmartControls()
+      return
+    }
+    if (e.code === 'Digit2') {
+      e.preventDefault()
+      toggleEditor()
+      return
+    }
+    if (e.code === 'Digit3') {
+      e.preventDefault()
+      toggleLibraryDrawer()
       return
     }
     const redoKey = (e.code === 'KeyZ' && e.shiftKey) || e.code === 'KeyY'
@@ -117,7 +137,7 @@ function onKeyDown(e: KeyboardEvent): void {
   }
   if (e.code === 'Home') {
     e.preventDefault()
-    movePlayhead(0)
+    rewindToStart()
     return
   }
 

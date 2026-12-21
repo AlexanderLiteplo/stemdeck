@@ -20,6 +20,7 @@ export default function App() {
   const masterGain = useStore((s) => s.masterGain)
   const toast = useStore((s) => s.toast)
   const view = useStudio((s) => s.view)
+  const showLibraryDrawer = useStudio((s) => s.showLibraryDrawer)
   const [initError, setInitError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -92,7 +93,7 @@ export default function App() {
         <Studio />
       )}
 
-      <Library />
+      {(view === 'decks' || showLibraryDrawer) && <Library />}
 
       {toast && <div className="toast">{toast}</div>}
       <TooltipLayer />

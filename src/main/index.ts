@@ -16,6 +16,15 @@ import { checkYoutube, downloadYoutubeAudio, findFfmpeg } from './youtube'
 import { execFile } from 'child_process'
 import { tmpdir } from 'os'
 import { saveReel } from './video'
+import {
+  deleteDiskSong,
+  getDiskSong,
+  listDiskSongs,
+  renameDiskSong,
+  safeFilename,
+  saveDiskSong,
+  type SongDiskRecord
+} from './songs-store'
 
 const isDev = !app.isPackaged && !!process.env.ELECTRON_RENDERER_URL
 let mainWindow: BrowserWindow | null = null
@@ -217,6 +226,131 @@ function registerIpc(): void {
   ipcMain.handle('path:reveal', (_event, filePath: string) => {
     shell.showItemInFolder(filePath)
   })
+
+  // Studio songs live as individual JSON files in userData/songs (no 5MB localStorage ceiling).
+  const songsDir = (): string => path.join(app.getPath('userData'), 'songs')
+
+  ipcMain.handle('songs:list', () => listDiskSongs(songsDir()))
+
+  ipcMain.handle('songs:get', (_event, id: string) => getDiskSong(songsDir(), id))
+
+  ipcMain.handle('songs:save', async (_event, record: SongDiskRecord) => {
+    await saveDiskSong(songsDir(), record)
+    return true
+  })
+
+  ipcMain.handle('songs:rename', (_event, id: string, name: string) =>
+    renameDiskSong(songsDir(), id, name)
+  )
+
+  ipcMain.handle('songs:delete', (_event, id: string) => deleteDiskSong(songsDir(), id))
+
+  ipcMain.handle('songs:open-folder', async () => {
+    const dir = songsDir()
+    await fs.mkdir(dir, { recursive: true })
+    await shell.openPath(dir)
+  })
+
+  ipcMain.handle('songs:export-file', async (_event, name: string, data: unknown) => {
+    const result = await dialog.showSaveDialog({
+      title: 'Export StemDeck song',
+      defaultPath: path.join(app.getPath('music'), `${safeFilename(name)}.stemdeck`),
+      filters: [
+        { name: 'StemDeck Song', extensions: ['stemdeck', 'json'] },
+        { name: 'All Files', extensions: ['*'] }
+      ]
+    })
+    if (result.canceled || !result.filePath) return null
+    const payload = {
+      format: 'stemdeck-song',
+      version: 1,
+      name,
+      exportedAt: new Date().toISOString(),
+      data
+    }
+    await fs.writeFile(result.filePath, JSON.stringify(payload, null, 2), 'utf8')
+    return { path: result.filePath }
+  })
+
+  ipcMain.handle('songs:import-file', async () => {
+    const result = await dialog.showOpenDialog({
+      title: 'Import StemDeck song',
+      properties: ['openFile'],
+      filters: [{ name: 'StemDeck Song', extensions: ['stemdeck', 'json'] }]
+    })
+    if (result.canceled || !result.filePaths[0]) return null
+    const filePath = result.filePaths[0]
+    const raw = await fs.readFile(filePath, 'utf8')
+    const parsed = JSON.parse(raw) as { name?: string; data?: unknown }
+    const fallbackName = path.basename(filePath).replace(/\.(stemdeck|json)$/i, '') || 'Imported song'
+    if (parsed && typeof parsed === 'object' && parsed.data) {
+      return { name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : fallbackName, data: parsed.data }
+    }
+    return { name: fallbackName, data: parsed }
+  })
+
+  ipcMain.handle('songs:has-ffmpeg', async () => (await findFfmpeg()) !== null)
+
+  ipcMain.handle(
+    'songs:save-audio',
+    async (
+      _event,
+      opts: {
+        name: string
+        wavData: ArrayBuffer
+        format: 'wav' | 'mp3'
+        destination: 'dialog' | 'recordings'
+      }
+    ) => {
+      const base = safeFilename(opts.name, 'stemdeck-song')
+      const ffmpeg = opts.format === 'mp3' ? await findFfmpeg() : null
+      const actualFormat: 'wav' | 'mp3' = opts.format === 'mp3' && ffmpeg ? 'mp3' : 'wav'
+      let outFile: string
+
+      if (opts.destination === 'recordings') {
+        const dir = recordingsDir()
+        await fs.mkdir(dir, { recursive: true })
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+        outFile = path.join(dir, `${base}-${stamp}.${actualFormat}`)
+      } else {
+        const result = await dialog.showSaveDialog({
+          title: 'Export song audio',
+          defaultPath: path.join(app.getPath('music'), `${base}.${actualFormat}`),
+          filters:
+            actualFormat === 'mp3'
+              ? [{ name: 'MP3 Audio', extensions: ['mp3'] }]
+              : [{ name: 'WAV Audio (Lossless)', extensions: ['wav'] }]
+        })
+        if (result.canceled || !result.filePath) return null
+        outFile = result.filePath
+      }
+
+      if (actualFormat === 'mp3' && ffmpeg) {
+        const tmpWav = path.join(tmpdir(), `stemdeck-bounce-${Date.now()}.wav`)
+        await fs.writeFile(tmpWav, Buffer.from(opts.wavData))
+        try {
+          await new Promise<void>((resolve, reject) => {
+            execFile(
+              ffmpeg,
+              ['-y', '-i', tmpWav, '-codec:a', 'libmp3lame', '-b:a', '320k', outFile],
+              { timeout: 10 * 60 * 1000, env: subprocessEnv() },
+              (err) => (err ? reject(err) : resolve())
+            )
+          })
+        } finally {
+          await fs.rm(tmpWav, { force: true })
+        }
+        return { path: outFile, format: 'mp3' as const }
+      }
+
+      await fs.writeFile(outFile, Buffer.from(opts.wavData))
+      return {
+        path: outFile,
+        format: 'wav' as const,
+        note: opts.format === 'mp3' ? 'ffmpeg not installed — saved as lossless WAV' : undefined
+      }
+    }
+  )
 }
 
 app.whenReady().then(() => {

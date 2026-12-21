@@ -214,8 +214,10 @@ export interface ChopSettings {
 /** Number of chop pads (4×4 grid). */
 export const CHOP_PADS = 16
 export const STEPS_PER_BAR = 16
-/** Patterns always store this many steps so shrinking `bars` is non-destructive. */
-export const MAX_STEPS = 64
+/** Patterns always store this many steps (8 bars) so shrinking `bars` is non-destructive. */
+export const MAX_STEPS = 128
+
+export type PatternBars = 1 | 2 | 4 | 8
 
 export interface SynthNote {
   /** 0-based 16th-note step. */
@@ -230,11 +232,13 @@ export interface SynthNote {
 
 interface PatternBase {
   id: string
-  /** Short label shown on clips and in the pattern picker ("A", "B"…). */
+  /** Short letter label shown on clips and in the pattern picker ("A", "B"…). */
   name: string
+  /** Optional descriptive name for long songs (e.g. "Verse Beat", "Chorus Lead"). */
+  label?: string
   /** The track this pattern was made on; the picker lists a track's own patterns. */
   trackId: string
-  bars: 1 | 2 | 4
+  bars: PatternBars
 }
 
 export interface DrumPattern extends PatternBase {
@@ -287,6 +291,19 @@ export interface Clip {
 export interface MixerTrack {
   volume: number
   mute: boolean
+  /** Stereo position -1 (left) .. 1 (right), default 0. */
+  pan?: number
+}
+
+/** Named arrangement marker along the top of the timeline (GarageBand Arrangement Track). */
+export interface SongSection {
+  id: string
+  name: string
+  /** Start position in 16th-note steps (bar-aligned). */
+  start: number
+  /** Length in 16th-note steps (bar-aligned, >= 16). */
+  length: number
+  color: string
 }
 
 /** LOOP repeats each track's open pattern; SONG plays the clips on the timeline. */
@@ -309,9 +326,13 @@ export interface EngineTrack {
 export interface StudioTrack extends EngineTrack {
   name: string
   volume: number
+  /** Stereo pan -1..1 (0 = center). */
+  pan?: number
   mute: boolean
   /** While any track is soloed, only soloed tracks sound. */
   solo: boolean
+  /** Optional accent color for GarageBand-style track headers & regions. */
+  color?: string
   /** Synth tracks only: this track's sound. */
   patch?: SynthPatch
 }

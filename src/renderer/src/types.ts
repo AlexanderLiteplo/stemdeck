@@ -54,6 +54,42 @@ export interface StemDeckApi {
   checkYoutube(): Promise<{ ytdlp: string | null; ffmpeg: string | null }>
   downloadYoutube(url: string): Promise<string[]>
   onYoutubeProgress(callback: (event: { url: string; line: string }) => void): () => void
+  listDiskSongs(): Promise<
+    {
+      id: string
+      name: string
+      savedAt: number
+      bpm?: number
+      bars?: number
+      durationSec?: number
+      trackCount?: number
+      sectionCount?: number
+    }[]
+  >
+  getDiskSong(id: string): Promise<{ name: string; data: unknown } | null>
+  saveDiskSong(record: {
+    id: string
+    name: string
+    savedAt: number
+    bpm?: number
+    bars?: number
+    durationSec?: number
+    trackCount?: number
+    sectionCount?: number
+    data: unknown
+  }): Promise<boolean>
+  renameDiskSong(id: string, name: string): Promise<boolean>
+  deleteDiskSong(id: string): Promise<void>
+  openSongsFolder(): Promise<void>
+  exportSongFile(name: string, data: unknown): Promise<{ path: string } | null>
+  importSongFile(): Promise<{ name: string; data: unknown } | null>
+  hasFfmpeg(): Promise<boolean>
+  saveSongAudio(opts: {
+    name: string
+    wavData: ArrayBuffer
+    format: 'wav' | 'mp3'
+    destination: 'dialog' | 'recordings'
+  }): Promise<{ path: string; format: 'wav' | 'mp3'; note?: string } | null>
 }
 
 export interface RecordingInfo {

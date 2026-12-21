@@ -75,7 +75,48 @@ const api = {
       callback(payload)
     ipcRenderer.on('youtube:progress', listener)
     return () => ipcRenderer.removeListener('youtube:progress', listener)
-  }
+  },
+  listDiskSongs: (): Promise<
+    {
+      id: string
+      name: string
+      savedAt: number
+      bpm?: number
+      bars?: number
+      durationSec?: number
+      trackCount?: number
+      sectionCount?: number
+    }[]
+  > => ipcRenderer.invoke('songs:list'),
+  getDiskSong: (id: string): Promise<{ name: string; data: unknown } | null> =>
+    ipcRenderer.invoke('songs:get', id),
+  saveDiskSong: (record: {
+    id: string
+    name: string
+    savedAt: number
+    bpm?: number
+    bars?: number
+    durationSec?: number
+    trackCount?: number
+    sectionCount?: number
+    data: unknown
+  }): Promise<boolean> => ipcRenderer.invoke('songs:save', record),
+  renameDiskSong: (id: string, name: string): Promise<boolean> =>
+    ipcRenderer.invoke('songs:rename', id, name),
+  deleteDiskSong: (id: string): Promise<void> => ipcRenderer.invoke('songs:delete', id),
+  openSongsFolder: (): Promise<void> => ipcRenderer.invoke('songs:open-folder'),
+  exportSongFile: (name: string, data: unknown): Promise<{ path: string } | null> =>
+    ipcRenderer.invoke('songs:export-file', name, data),
+  importSongFile: (): Promise<{ name: string; data: unknown } | null> =>
+    ipcRenderer.invoke('songs:import-file'),
+  hasFfmpeg: (): Promise<boolean> => ipcRenderer.invoke('songs:has-ffmpeg'),
+  saveSongAudio: (opts: {
+    name: string
+    wavData: ArrayBuffer
+    format: 'wav' | 'mp3'
+    destination: 'dialog' | 'recordings'
+  }): Promise<{ path: string; format: 'wav' | 'mp3'; note?: string } | null> =>
+    ipcRenderer.invoke('songs:save-audio', opts)
 }
 
 export type StemDeckApi = typeof api

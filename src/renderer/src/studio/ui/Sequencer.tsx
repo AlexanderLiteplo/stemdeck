@@ -11,6 +11,7 @@ import {
   hitChop,
   hitDrum,
   openPattern,
+  renamePatternLabel,
   setBars,
   setChopStep,
   setDrumStep,
@@ -35,8 +36,10 @@ const TRACK_HELP = {
 }
 
 export function Sequencer() {
-  const kind = useStudio((s) => selTrack(s).kind)
-  const bars = useStudio((s) => selPattern(s).bars)
+  const track = useStudio(selTrack)
+  const kind = track.kind
+  const pattern = useStudio(selPattern)
+  const bars = pattern.bars
   const rollBase = useStudio((s) => s.rollBase)
   const steps = bars * STEPS_PER_BAR
 
@@ -44,19 +47,19 @@ export function Sequencer() {
     <div className="sequencer">
       <div className="seq-head">
         <span className="instrument-name" {...tip('Pattern', TRACK_HELP[kind])}>
-          {kind === 'synth' ? 'PIANO ROLL' : 'STEPS'}
+          {track.name} · {kind === 'synth' ? 'PIANO ROLL' : 'STEPS'}
         </span>
         <PatternPicker />
         {kind === 'drums' && <GroovePicker />}
         <Seg
-          options={[1, 2, 4] as const}
+          options={[1, 2, 4, 8] as const}
           value={bars}
-          labels={{ '1': '1 BAR', '2': '2 BARS', '4': '4 BARS' }}
+          labels={{ '1': '1 BAR', '2': '2 BARS', '4': '4 BARS', '8': '8 BARS' }}
           title="Pattern length"
-          help="How many bars this pattern is before it repeats. Shortening never deletes anything — the extra bars come back when you lengthen it again. Different tracks can have different lengths."
+          help="How many bars this pattern spans before repeating (1, 2, 4 or 8 bars for long melodies & progressions). Shortening is non-destructive."
           onChange={setBars}
         />
-        <button className="mini-btn" onClick={duplicateBars} {...tip('Duplicate', 'Copies the first half of the pattern onto the second half — the fastest way to turn 1 bar into 2, or 2 into 4. Then tweak the ending.')}>
+        <button className="mini-btn" onClick={duplicateBars} {...tip('Duplicate', 'Copies the first half of the pattern onto the second half — fast way to turn 1 bar into 2, 2 into 4, or 4 into 8.')}>
           DUPLICATE
         </button>
         <button className="mini-btn" onClick={clearPattern} {...tip('Clear', 'Erase everything in this pattern. Other patterns and other tracks are untouched.')}>
@@ -70,21 +73,17 @@ export function Sequencer() {
           </span>
         )}
       </div>
-      {kind === 'drums' && <DrumGrid steps={steps} />}
-      {kind === 'chops' && <ChopGrid steps={steps} />}
-      {kind === 'synth' && <PianoRoll steps={steps} />}
+      <div className={bars >= 8 ? 'seq-scroll-wide' : undefined}>
+        {kind === 'drums' && <DrumGrid steps={steps} />}
+        {kind === 'chops' && <ChopGrid steps={steps} />}
+        {kind === 'synth' && <PianoRoll steps={steps} />}
+      </div>
     </div>
   )
 }
 
-/** Pointer travel before pressing a pattern letter counts as dragging it to the timeline. */
 const CHIP_DRAG_PX = 5
 
-/**
- * The selected track's patterns: pick which one to edit, start a new one,
- * branch a variation — and put the open one into the song, with the button or
- * by dragging its letter onto the track's lane.
- */
 function PatternPicker() {
   const trackId = useStudio((s) => s.selectedTrack)
   const openId = useStudio((s) => selTrack(s).patternId)
@@ -108,12 +107,18 @@ function PatternPicker() {
       {mine.map((p) => {
         const count = uses(p.id)
         const color = patternColor(p.name)
+        const chipTitle = p.label ? `${p.name} · ${p.label}` : p.name
         return (
           <button
             key={p.id}
             className={`pattern-chip ${p.id === openId ? 'active' : ''} ${count === 0 ? 'unused' : ''}`}
             style={{ borderColor: color, ...(p.id === openId ? { background: color } : {}) }}
             onClick={() => openPattern(p.id)}
+            onDoubleClick={(e) => {
+              e.stopPropagation()
+              const next = window.prompt(`Nickname for pattern ${p.name} (optional):`, p.label ?? '')
+              if (next !== null) renamePatternLabel(p.id, next)
+            }}
             onPointerDown={(e) => {
               if (e.button !== 0) return
               e.currentTarget.setPointerCapture(e.pointerId)
@@ -136,27 +141,30 @@ function PatternPicker() {
               press.current = null
               usePatternDrag.setState({ drag: null })
             }}
-            {...tip(`Pattern ${p.name}`, `${count === 0 ? 'Not in the song yet — press ＋ ADD TO SONG, or drag this letter up onto the track’s lane.' : `Played by ${count} clip${count === 1 ? '' : 's'} on the timeline — editing it changes all of them. Drag this letter onto the lane to place it again.`} The open pattern is what LOOP mode plays.`)}
+            {...tip(
+              `Pattern ${chipTitle}`,
+              `${count === 0 ? 'Not in the song yet — press ＋ ADD TO SONG, or drag this chip onto the track lane.' : `Played by ${count} clip${count === 1 ? '' : 's'} on the timeline.`} Double-click to set a nickname (e.g. Verse, Fill).`
+            )}
           >
-            {p.name}
+            {chipTitle}
           </button>
         )
       })}
-      <button className="mini-btn" onClick={() => addPattern(false)} {...tip('New pattern', 'Start an empty pattern on this track — a different beat or melody for another part of the song.')}>
+      <button className="mini-btn" onClick={() => addPattern(false)} {...tip('New pattern', 'Start an empty pattern on this track.')}>
         ＋ NEW
       </button>
-      <button className="mini-btn" onClick={() => addPattern(true)} {...tip('Copy as variation', 'Duplicates this pattern under the next letter so you can change it — add a fill, drop the kick — without touching the original.')}>
+      <button className="mini-btn" onClick={() => addPattern(true)} {...tip('Copy as variation', 'Duplicate this pattern under the next letter to build a variation.')}>
         COPY
       </button>
       {mine.length > 1 && (
-        <button className="mini-btn" onClick={deleteOpenPattern} {...tip('Delete pattern', 'Deletes this pattern and every clip on the timeline that plays it.')}>
+        <button className="mini-btn" onClick={deleteOpenPattern} {...tip('Delete pattern', 'Deletes this pattern and its clips.')}>
           ✕
         </button>
       )}
       <button
         className={`add-to-song ${openUnused ? 'nudge' : ''}`}
         onClick={() => addPatternToSong()}
-        {...tip('Add to song', `Puts pattern ${open?.name ?? ''} on the timeline, right after this track’s last clip. Press it again to repeat the pattern. ${openUnused ? 'This pattern is not in the song yet, so SONG mode will not play it until you add it.' : ''} You can also drag the pattern’s letter onto the track’s lane to place it exactly where you want.`)}
+        {...tip('Add to song', `Appends pattern ${open?.name ?? ''} after this track’s last clip. You can also drag any pattern chip directly onto its lane.`)}
       >
         ＋ ADD TO SONG
       </button>
@@ -169,7 +177,6 @@ function PatternPicker() {
   )
 }
 
-/** Load a ready-made groove into the open drum pattern. */
 function GroovePicker() {
   return (
     <select
@@ -179,7 +186,7 @@ function GroovePicker() {
         if (e.target.value) applyGroove(e.target.value)
         e.target.blur()
       }}
-      {...tip('Grooves', 'Replace this pattern with a classic beat from a style — boom bap, trap, house, jungle… — then make it yours. ⌘Z brings back what you had.')}
+      {...tip('Grooves', 'Load a classic drum groove (boom bap, trap, house, jungle…) into this pattern.')}
     >
       <option value="">GROOVES…</option>
       {GROOVES.map((g) => (
@@ -197,13 +204,10 @@ interface Row {
   color?: string
   values: number[]
   onPreview: () => void
-  /** Hits per step (2..4 = a roll); rows without rolls leave it out. */
   rolls?: number[]
-  /** Right-click a step: cycle its roll. */
   onRoll?: (step: number) => void
 }
 
-/** Shared paint state so a drag keeps adding (or erasing) across cells. */
 let paint: { value: number } | null = null
 window.addEventListener('pointerup', () => (paint = null))
 
@@ -217,7 +221,7 @@ function StepGrid({
   onSet: (row: number, step: number, value: number) => void
 }) {
   return (
-    <div className="step-grid">
+    <div className="step-grid" style={steps > 64 ? { minWidth: `${steps * 14 + 78}px` } : undefined}>
       {rows.map((row, r) => (
         <div className="grid-row" key={row.key}>
           <button
