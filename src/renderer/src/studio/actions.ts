@@ -4,18 +4,29 @@
  */
 import { engine } from '../audio/engine'
 import { computePeaks, type WaveformPeaks } from '../audio/analysis'
+import { addRecordingToLibrary } from '../controller'
 import { showToast, useStore } from '../state/store'
+import { bounceSongToWav } from './bounce'
 import { studio } from './engine'
 import { randomPatch } from './chaos'
 import { chordNotes, chordPads, type SongScale } from './chords'
-import { carve, clampShift, clipEnd, splitClip } from './clips'
+import {
+  carve,
+  clampShift,
+  clipEnd,
+  duplicateRange,
+  insertTime,
+  mergeClips,
+  removeTime,
+  splitClip
+} from './clips'
 import { clearHistory, takeRedo, takeUndo, withoutHistory } from './history'
 import { BUILTIN_PREFIX, builtinLabel } from './builtinSamples'
 import { writeDrumRows } from './drumtext'
 import { GROOVES } from './grooves'
 import { DRUM_KITS, SYNTH_PRESETS, cloneKit, clonePatch, newPattern, uid } from './presets'
-import { SONG_KEYS, pickSong, type SongData } from './song'
-import { dropSong, getSong, listSongs, putSong, renameSaved } from './songs'
+import { SONG_KEYS, pickSong, sanitizeSong, type SongData } from './song'
+import { dropSong, hydrateDiskSongs, listSongs, loadSongById, putSong, renameSaved } from './songs'
 import { SONG_TEMPLATES, type TemplateId } from './templates'
 import {
   ZOOM_MAX,
@@ -44,7 +55,9 @@ import {
   type DrumVoice,
   type DrumVoiceId,
   type Pattern,
+  type PatternBars,
   type PlayMode,
+  type SongSection,
   type StudioTrack,
   type SynthNote,
   type SynthPatch
@@ -53,7 +66,29 @@ import {
 const get = useStudio.getState
 const set = useStudio.setState
 
-const MAX_SYNTH_TRACKS = 8
+const MAX_SYNTH_TRACKS = 16
+
+export const TRACK_COLORS = [
+  '#39c5ff',
+  '#ff7a39',
+  '#7c5cff',
+  '#2ee66b',
+  '#ffd23c',
+  '#ff4d6d',
+  '#c084fc',
+  '#22d3ee'
+] as const
+
+export const SECTION_PRESETS = [
+  { name: 'Intro', bars: 8, color: '#39c5ff' },
+  { name: 'Verse', bars: 16, color: '#7c5cff' },
+  { name: 'Pre-Chorus', bars: 4, color: '#c084fc' },
+  { name: 'Chorus', bars: 8, color: '#2ee66b' },
+  { name: 'Drop', bars: 16, color: '#ff4d6d' },
+  { name: 'Breakdown', bars: 8, color: '#ffd23c' },
+  { name: 'Bridge', bars: 8, color: '#22d3ee' },
+  { name: 'Outro', bars: 8, color: '#ff7a39' }
+] as const
 
 // ---------- Setup ----------
 
@@ -74,12 +109,16 @@ function syncProject(): void {
   studio.setProject({ tracks, patterns, clips })
 }
 
-/** Push levels to the engine. While any track is soloed, the others are silenced. */
+/** Push levels & pan to the engine. While any track is soloed, the others are silenced. */
 function syncMixer(): void {
   const { tracks } = get()
   const soloing = tracks.some((t) => t.solo)
   for (const t of tracks) {
-    studio.setTrack(t.id, { volume: t.volume, mute: t.mute || (soloing && !t.solo) })
+    studio.setTrack(t.id, {
+      volume: t.volume,
+      mute: t.mute || (soloing && !t.solo),
+      pan: t.pan ?? 0
+    })
   }
 }
 
@@ -131,6 +170,41 @@ function applySong(data: SongData): void {
   }
 }
 
+// ---------- Workspace Drawers (GarageBand UX) ----------
+
+export function toggleSmartControls(): void {
+  set({ showSmartControls: !get().showSmartControls })
+}
+
+export function toggleEditor(): void {
+  set({ showEditor: !get().showEditor })
+}
+
+export function openEditorForTrack(trackId?: string): void {
+  if (trackId) selectTrack(trackId)
+  if (!get().showEditor) set({ showEditor: true })
+}
+
+export function toggleLibraryDrawer(): void {
+  set({ showLibraryDrawer: !get().showLibraryDrawer })
+}
+
+export function toggleArrangementTrack(): void {
+  set({ showArrangementTrack: !get().showArrangementTrack })
+}
+
+export function toggleFollowPlayhead(): void {
+  set({ followPlayhead: !get().followPlayhead })
+}
+
+export function setArrangeHeight(height: number): void {
+  set({ arrangeHeight: Math.round(Math.max(180, Math.min(680, height))) })
+}
+
+export function setExportModalOpen(open: boolean): void {
+  set({ exportModalOpen: open })
+}
+
 // ---------- Undo / redo ----------
 
 export function undo(): void {
@@ -147,15 +221,8 @@ export function redo(): void {
 
 // ---------- Songs ----------
 
-/*
- * The open song saves itself into the library a moment after every change, so
- * the song list is always current and nothing depends on remembering to save.
- * SAVE (⌘S) just does it immediately.
- */
-
 const AUTOSAVE_MS = 800
 let autosaveTimer: ReturnType<typeof setTimeout> | null = null
-/** Warn once when storage refuses a write, not on every keystroke after. */
 let storageWarned = false
 
 function cancelAutosave(): void {
@@ -163,19 +230,18 @@ function cancelAutosave(): void {
   autosaveTimer = null
 }
 
-/** Write the open song into the library now. Returns false when storage refused it. */
+/** Write the open song into the library now (disk + cache). Returns false only if storage refused it. */
 function writeOpenSong(): boolean {
   cancelAutosave()
   const s = get()
   const ok = putSong(s.songId, s.songName, pickSong(s))
-  if (!ok && !storageWarned) showToast('Could not save — storage is full. Delete some old songs to make room.')
+  if (!ok && !storageWarned) showToast('Could not save — storage is full. Export or delete old songs to make room.')
   storageWarned = !ok
   set({ songs: listSongs(), songDirty: !ok })
   return ok
 }
 
 useStudio.subscribe((state, prev) => {
-  // Switching songs is handled by switchSong; this only watches edits to the open song.
   if (state.songId !== prev.songId) return
   if (state.songName === prev.songName && !SONG_KEYS.some((key) => state[key] !== prev[key])) return
   cancelAutosave()
@@ -183,7 +249,6 @@ useStudio.subscribe((state, prev) => {
   if (!state.songDirty) set({ songDirty: true })
 })
 
-// Closing the window inside the autosave delay must not lose the last edit.
 window.addEventListener('pagehide', () => {
   if (autosaveTimer) writeOpenSong()
 })
@@ -193,6 +258,22 @@ export function saveSong(): void {
   if (writeOpenSong()) showToast(`Saved “${get().songName}”`)
 }
 
+/** Save a new copy of the open song and switch to it (⇧⌘S / Save As). */
+export function saveSongAsCopy(customName?: string): string | null {
+  const s = get()
+  writeOpenSong()
+  const copyId = uid('song')
+  const name = freeSongName((customName?.trim() || `${s.songName} copy`).slice(0, 60))
+  const data = structuredClone(pickSong(s))
+  if (!putSong(copyId, name, data)) {
+    showToast('Could not save copy — storage is full')
+    return null
+  }
+  switchSong(copyId, name, data)
+  showToast(`Saved copy “${name}”`)
+  return copyId
+}
+
 /** Swap the open song for another one. History and playback don't carry over. */
 function switchSong(songId: string, songName: string, data: SongData): void {
   if (studio.playing) stopTransport()
@@ -200,7 +281,6 @@ function switchSong(songId: string, songName: string, data: SongData): void {
   clearHistory()
   studio.seek(0)
   set({ songId, songName, songPos: 0, selectedClips: [] })
-  // Loading is not an edit: don't re-save the song just opened (it would look "saved just now").
   cancelAutosave()
   set({ songDirty: false, songs: listSongs() })
 }
@@ -222,9 +302,9 @@ export function newSong(templateId: TemplateId): string {
   return id
 }
 
-export function openSong(id: string): void {
+export async function openSong(id: string): Promise<void> {
   if (id === get().songId) return
-  const song = getSong(id)
+  const song = await loadSongById(id)
   if (!song) {
     showToast('That song could not be opened')
     return
@@ -246,9 +326,10 @@ export function renameSong(id: string, name: string): void {
 }
 
 /** Save a copy of a song under "<name> copy". The open song stays open. Returns the copy's id. */
-export function duplicateSong(id: string): string | null {
+export async function duplicateSong(id: string): Promise<string | null> {
   const s = get()
-  const source = id === s.songId ? { name: s.songName, data: structuredClone(pickSong(s)) } : getSong(id)
+  const source =
+    id === s.songId ? { name: s.songName, data: structuredClone(pickSong(s)) } : await loadSongById(id)
   if (!source) return null
   const copyId = uid('song')
   const name = freeSongName(`${source.name} copy`)
@@ -257,11 +338,12 @@ export function duplicateSong(id: string): string | null {
     return null
   }
   set({ songs: listSongs() })
+  showToast(`Duplicated as “${name}”`)
   return copyId
 }
 
 /** Delete a song for good. Deleting the open one opens the most recent other song (or a blank one). */
-export function deleteSong(id: string): void {
+export async function deleteSong(id: string): Promise<void> {
   if (id !== get().songId) {
     dropSong(id)
     set({ songs: listSongs() })
@@ -269,13 +351,119 @@ export function deleteSong(id: string): void {
   }
   cancelAutosave()
   const next = listSongs().find((song) => song.id !== id)
-  const saved = next ? getSong(next.id) : null
+  const saved = next ? await loadSongById(next.id) : null
   dropSong(id)
   if (next && saved) {
     switchSong(next.id, saved.name, saved.data)
   } else {
     switchSong(uid('song'), 'Untitled', SONG_TEMPLATES[0].build())
     writeOpenSong()
+  }
+}
+
+/** Export a song (open or saved) as a portable .stemdeck project file. */
+export async function exportSongProject(id?: string): Promise<string | null> {
+  const s = get()
+  const target =
+    !id || id === s.songId
+      ? { name: s.songName, data: pickSong(s) }
+      : await loadSongById(id)
+  if (!target) {
+    showToast('Could not load song to export')
+    return null
+  }
+  try {
+    const res = await window.stemdeck.exportSongFile(target.name, target.data)
+    if (!res) return null
+    showToast(`Exported project to ${res.path.split(/[\\/]/).pop()}`)
+    return res.path
+  } catch (err) {
+    showToast(`Export failed: ${(err as Error).message}`)
+    return null
+  }
+}
+
+/** Import a .stemdeck / .json project file into the library and open it. */
+export async function importSongProject(): Promise<boolean> {
+  try {
+    const imported = await window.stemdeck.importSongFile()
+    if (!imported) return false
+    const clean = sanitizeSong(imported.data)
+    if (!clean) {
+      showToast('That file is not a valid StemDeck song')
+      return false
+    }
+    writeOpenSong()
+    const id = uid('song')
+    const name = freeSongName(imported.name)
+    switchSong(id, name, clean)
+    writeOpenSong()
+    showToast(`Imported “${name}”`)
+    return true
+  } catch (err) {
+    showToast(`Import failed: ${(err as Error).message}`)
+    return false
+  }
+}
+
+export async function openSongsFolder(): Promise<void> {
+  try {
+    await window.stemdeck.openSongsFolder()
+  } catch {
+    showToast('Could not open songs folder')
+  }
+}
+
+export interface ExportAudioRequest {
+  format: 'wav' | 'mp3'
+  range: 'full' | 'cycle'
+  destination: 'dialog' | 'recordings'
+  addToLibrary: boolean
+}
+
+/** Bounce the open song offline (faster than real time) to WAV or MP3. */
+export async function exportSongAudio(
+  req: ExportAudioRequest
+): Promise<{ path: string; format: 'wav' | 'mp3'; durationSec: number; note?: string } | null> {
+  if (get().exporting) return null
+  const s = get()
+  const songData = pickSong(s)
+  const range = req.range === 'cycle' && s.cycle ? s.cycle : null
+  set({ exporting: true })
+  try {
+    // Make sure all kit drum samples are decoded before offline render.
+    const samplePaths = DRUM_VOICES.map((v) => songData.kit.voices[v]?.sample?.path).filter(
+      (p): p is string => typeof p === 'string' && p.length > 0
+    )
+    await Promise.all(samplePaths.map((p) => ensureSample(p)))
+
+    const bounced = await bounceSongToWav(songData, {
+      range,
+      chopBuffer: chopData.buffer,
+      drumSamples: decodedSampleBuffers
+    })
+    const saved = await window.stemdeck.saveSongAudio({
+      name: s.songName,
+      wavData: bounced.wav,
+      format: req.format,
+      destination: req.destination
+    })
+    if (!saved) return null
+    if (req.addToLibrary) {
+      await addRecordingToLibrary(saved.path)
+    }
+    const filename = saved.path.split(/[\\/]/).pop() ?? saved.path
+    showToast(
+      saved.note
+        ? `Exported ${filename} (${saved.note})`
+        : `Exported ${filename}${req.addToLibrary ? ' and added to DJ library' : ''}`
+    )
+    return { path: saved.path, format: saved.format, durationSec: bounced.durationSec, note: saved.note }
+  } catch (err) {
+    showToast(`Audio export failed: ${(err as Error).message}`)
+    return null
+  } finally {
+    set({ exporting: false })
   }
 }
 
@@ -289,8 +477,12 @@ export function initStudio(): void {
   studio.seek(s.songPos)
   studio.onSongEnd = () => set({ playing: false, recordArm: false })
   if (s.chop.trackId) void loadChopTrack(s.chop.trackId, s.chop.source, true)
-  // A song that has never been written to the library (first run) goes in now, so it is listed.
   if (!listSongs().some((song) => song.id === s.songId)) writeOpenSong()
+  void hydrateDiskSongs().then((songs) => {
+    set({ songs })
+    // Ensure the currently open song is also persisted on disk right away.
+    if (!songs.some((song) => song.id === get().songId)) writeOpenSong()
+  })
 }
 
 export function setView(view: AppView): void {
@@ -322,13 +514,33 @@ function updateTrack(id: string, patch: Partial<StudioTrack>): void {
 
 /** Rename a track (its lane on the timeline). */
 export function renameTrack(id: string, name: string): void {
-  const trimmed = name.trim().slice(0, 16)
+  const trimmed = name.trim().slice(0, 20)
   if (trimmed) updateTrack(id, { name: trimmed })
 }
 
-export function setTrackMixer(id: string, patch: Partial<Pick<StudioTrack, 'volume' | 'mute' | 'solo'>>): void {
+export function setTrackMixer(
+  id: string,
+  patch: Partial<Pick<StudioTrack, 'volume' | 'mute' | 'solo' | 'pan'>>
+): void {
   updateTrack(id, patch)
   syncMixer()
+}
+
+export function setTrackColor(id: string, color: string): void {
+  updateTrack(id, { color })
+}
+
+/** Reorder tracks up or down in the timeline. */
+export function moveTrack(id: string, direction: -1 | 1): void {
+  const { tracks } = get()
+  const idx = tracks.findIndex((t) => t.id === id)
+  const target = idx + direction
+  if (idx < 0 || target < 0 || target >= tracks.length) return
+  const next = [...tracks]
+  const [moved] = next.splice(idx, 1)
+  next.splice(target, 0, moved)
+  set({ tracks: next })
+  syncProject()
 }
 
 /** Add another synth track with its own sound and an empty first pattern. */
@@ -343,19 +555,21 @@ export function addSynthTrack(): void {
   const names = new Set(tracks.map((t) => t.name))
   let number = synths.length + 1
   while (names.has(`SYNTH ${number}`)) number += 1
-  // A new track should sound different from the first one, so reach for the loud presets.
   const taken = new Set(synths.map((t) => t.patch?.name))
   const starter =
     SYNTH_PRESETS.find((p) => p.group !== SYNTH_PRESETS[0].group && !taken.has(p.name)) ?? SYNTH_PRESETS[0]
   const pattern = newPattern('synth', id, 'A', 2)
   const patch = clonePatch(starter)
+  const color = TRACK_COLORS[(tracks.length) % TRACK_COLORS.length]
   const track: StudioTrack = {
     id,
     kind: 'synth',
     name: `SYNTH ${number}`,
     volume: 0.8,
+    pan: 0,
     mute: false,
     solo: false,
+    color,
     patternId: pattern.id,
     patch
   }
@@ -364,6 +578,57 @@ export function addSynthTrack(): void {
   set({ tracks: [...tracks, track], patterns: { ...patterns, [pattern.id]: pattern }, selectedTrack: id })
   syncProject()
   syncMixer()
+}
+
+/** Duplicate a synth track (with its patch, pan, volume, patterns and clips) right below it. */
+export function duplicateSynthTrack(id: string): void {
+  const { tracks, patterns, clips } = get()
+  const source = tracks.find((t) => t.id === id)
+  if (!source || source.kind !== 'synth') return
+  const synths = tracks.filter((t) => t.kind === 'synth')
+  if (synths.length >= MAX_SYNTH_TRACKS) {
+    showToast(`That's the limit: ${MAX_SYNTH_TRACKS} synth tracks`)
+    return
+  }
+  const newId = uid('synth')
+  const patMap = new Map<string, string>()
+  const nextPatterns = { ...patterns }
+  for (const pat of Object.values(patterns)) {
+    if (pat.trackId !== id) continue
+    const pid = uid('pat')
+    patMap.set(pat.id, pid)
+    nextPatterns[pid] = { ...structuredClone(pat), id: pid, trackId: newId }
+  }
+  const clonedClips: Clip[] = clips
+    .filter((c) => c.trackId === id)
+    .map((c) => ({
+      ...c,
+      id: newClipId(),
+      trackId: newId,
+      patternId: patMap.get(c.patternId) ?? c.patternId
+    }))
+  const patch = source.patch ? clonePatch(source.patch) : clonePatch(SYNTH_PRESETS[0])
+  const copyTrack: StudioTrack = {
+    ...source,
+    id: newId,
+    name: `${source.name.slice(0, 14)} 2`,
+    patternId: patMap.get(source.patternId) ?? source.patternId,
+    color: TRACK_COLORS[(tracks.length + 1) % TRACK_COLORS.length],
+    patch
+  }
+  const idx = tracks.findIndex((t) => t.id === id)
+  const nextTracks = [...tracks.slice(0, idx + 1), copyTrack, ...tracks.slice(idx + 1)]
+  releaseAllKeys()
+  studio.setPatch(newId, patch)
+  set({
+    tracks: nextTracks,
+    patterns: nextPatterns,
+    clips: [...clips, ...clonedClips],
+    selectedTrack: newId
+  })
+  syncProject()
+  syncMixer()
+  showToast(`Duplicated track “${source.name}”`)
 }
 
 /** Delete a synth track with its patterns and clips. Drums, chops and the last synth stay. */
@@ -388,6 +653,131 @@ export function removeTrack(id: string): void {
   })
   syncProject()
   syncMixer()
+}
+
+// ---------- Arrangement Sections & Long-Song Time Ops ----------
+
+export function addSection(name?: string, startStep?: number, bars = 8, color?: string): void {
+  const s = get()
+  const preset = SECTION_PRESETS[s.sections.length % SECTION_PRESETS.length]
+  const afterLast = s.sections.reduce((max, sec) => Math.max(max, sec.start + sec.length), 0)
+  const start =
+    startStep !== undefined
+      ? Math.max(0, Math.round(startStep / STEPS_PER_BAR) * STEPS_PER_BAR)
+      : Math.max(afterLast, Math.round(s.songPos / STEPS_PER_BAR) * STEPS_PER_BAR)
+  const length = Math.max(1, bars) * STEPS_PER_BAR
+  const sec: SongSection = {
+    id: uid('sec'),
+    name: (name?.trim() || preset.name).slice(0, 24),
+    start,
+    length,
+    color: color ?? preset.color
+  }
+  const sections = [...s.sections, sec].sort((a, b) => a.start - b.start)
+  set({ sections })
+  showToast(`Added section “${sec.name}” at bar ${start / STEPS_PER_BAR + 1}`)
+}
+
+export function renameSection(id: string, name: string): void {
+  const trimmed = name.trim().slice(0, 24)
+  if (!trimmed) return
+  set({ sections: get().sections.map((sec) => (sec.id === id ? { ...sec, name: trimmed } : sec)) })
+}
+
+export function setSectionColor(id: string, color: string): void {
+  set({ sections: get().sections.map((sec) => (sec.id === id ? { ...sec, color } : sec)) })
+}
+
+export function updateSectionBounds(id: string, start: number, length: number): void {
+  const alignedStart = Math.max(0, Math.round(start / STEPS_PER_BAR) * STEPS_PER_BAR)
+  const alignedLen = Math.max(STEPS_PER_BAR, Math.round(length / STEPS_PER_BAR) * STEPS_PER_BAR)
+  set({
+    sections: get()
+      .sections.map((sec) => (sec.id === id ? { ...sec, start: alignedStart, length: alignedLen } : sec))
+      .sort((a, b) => a.start - b.start)
+  })
+}
+
+/** Duplicate an entire section (all tracks' clips inside it!) right after itself, shifting everything downstream. */
+export function duplicateSection(id: string): void {
+  const s = get()
+  const sec = s.sections.find((item) => item.id === id)
+  if (!sec) return
+  const res = duplicateRange(
+    s.clips,
+    s.sections,
+    sec.start,
+    sec.start + sec.length,
+    newClipId,
+    () => uid('sec'),
+    `${sec.name} 2`.slice(0, 24)
+  )
+  set({ clips: res.clips, sections: res.sections, selectedClips: res.insertedClipIds })
+  syncProject()
+  showToast(`Duplicated section “${sec.name}” (${sec.length / STEPS_PER_BAR} bars across all tracks)`)
+}
+
+/** Delete a section marker, or (with ripple=true) remove the entire bar range across all tracks and close the gap. */
+export function deleteSection(id: string, ripple = false): void {
+  const s = get()
+  const sec = s.sections.find((item) => item.id === id)
+  if (!sec) return
+  if (!ripple) {
+    set({ sections: s.sections.filter((item) => item.id !== id) })
+    return
+  }
+  const res = removeTime(s.clips, s.sections, sec.start, sec.start + sec.length, newClipId)
+  const keptIds = new Set(res.clips.map((c) => c.id))
+  set({
+    clips: res.clips,
+    sections: res.sections,
+    selectedClips: s.selectedClips.filter((cid) => keptIds.has(cid))
+  })
+  syncProject()
+  showToast(`Removed section “${sec.name}” and shifted later bars left`)
+}
+
+/** Cycle-loop a section and jump the playhead to its start. */
+export function cycleSection(id: string): void {
+  const sec = get().sections.find((item) => item.id === id)
+  if (!sec) return
+  setCycle({ start: sec.start, end: sec.start + sec.length })
+  seekSong(sec.start)
+}
+
+/** Ripple-insert N empty bars at the playhead across all tracks & sections. */
+export function insertBarsAtPlayhead(bars: number): void {
+  const s = get()
+  const at = Math.max(0, Math.round(s.songPos / STEPS_PER_BAR) * STEPS_PER_BAR)
+  const delta = Math.max(1, bars) * STEPS_PER_BAR
+  const res = insertTime(s.clips, s.sections, at, delta, newClipId)
+  set({ clips: res.clips, sections: res.sections })
+  syncProject()
+  showToast(`Inserted ${bars} blank ${bars === 1 ? 'bar' : 'bars'} at bar ${at / STEPS_PER_BAR + 1}`)
+}
+
+/** Jump playhead to previous / next section marker (or ±4 bars if no sections exist). */
+export function jumpSection(direction: -1 | 1): void {
+  const s = get()
+  const live = s.mode === 'song' && s.playing ? transportPosition() : -1
+  const current = live >= 0 ? live : s.songPos
+  if (s.sections.length > 0) {
+    const starts = [...new Set([0, ...s.sections.map((sec) => sec.start)])].sort((a, b) => a - b)
+    if (direction > 0) {
+      const next = starts.find((st) => st > current + 1)
+      if (next !== undefined) {
+        seekSong(next)
+        return
+      }
+    } else {
+      const prev = [...starts].reverse().find((st) => st < current - 1)
+      if (prev !== undefined) {
+        seekSong(prev)
+        return
+      }
+    }
+  }
+  seekSong(Math.max(0, Math.round((current + direction * STEPS_PER_BAR * 4) / STEPS_PER_BAR) * STEPS_PER_BAR))
 }
 
 // ---------- Transport ----------
@@ -417,7 +807,7 @@ export function setMode(mode: PlayMode): void {
 
 /** Move the song playhead (also while playing). Switches to SONG mode: you are pointing at the timeline. */
 export function seekSong(step: number): void {
-  setMode('song')
+  if (get().mode !== 'song') setMode('song')
   movePlayhead(step)
 }
 
@@ -428,6 +818,16 @@ export function movePlayhead(step: number): void {
   set({ songPos })
 }
 
+/** Return to bar 1 (or cycle start when cycle is on and playhead is past it). */
+export function rewindToStart(): void {
+  const { cycle, cycleOn, songPos } = get()
+  if (cycleOn && cycle && songPos !== cycle.start) {
+    seekSong(cycle.start)
+  } else {
+    seekSong(0)
+  }
+}
+
 export function setCycle(cycle: CycleRange | null): void {
   set({ cycle, cycleOn: cycle !== null })
   syncCycle()
@@ -436,7 +836,6 @@ export function setCycle(cycle: CycleRange | null): void {
 export function toggleCycle(): void {
   const { cycle, cycleOn, clips } = get()
   if (!cycle) {
-    // Nothing marked yet: cycle the whole song (or the first four bars of an empty one).
     setCycle({ start: 0, end: Math.max(songEnd(clips), STEPS_PER_BAR * 4) })
     return
   }
@@ -491,15 +890,14 @@ export function toggleMetronome(): void {
   set({ metronome: next })
 }
 
-/** Global playhead in steps (loop mode: within the 4-bar loop; song mode: song position). -1 when stopped. */
+/** Global playhead in steps (loop mode: within the loop; song mode: song position). -1 when stopped. */
 export function transportPosition(): number {
   return studio.ready ? studio.getStepPosition() : -1
 }
 
 /**
  * Where playback is inside the pattern open in the editor, as a fractional
- * step — or -1 when it isn't sounding (stopped, or in SONG mode while the
- * playhead is outside every clip of that pattern on the selected track).
+ * step — or -1 when it isn't sounding.
  */
 export function editorPosition(): number {
   const pos = transportPosition()
@@ -525,8 +923,15 @@ export function totalSteps(): number {
   return patternSteps(selPattern(get()))
 }
 
-export function setBars(bars: 1 | 2 | 4): void {
+export function setBars(bars: PatternBars): void {
   commitPattern({ ...selPattern(get()), bars })
+}
+
+export function renamePatternLabel(patternId: string, label: string): void {
+  const pat = get().patterns[patternId]
+  if (!pat) return
+  const cleaned = label.trim().slice(0, 24)
+  commitPattern({ ...pat, label: cleaned || undefined })
 }
 
 export function setDrumStep(voice: DrumVoiceId, step: number, velocity: number): void {
@@ -535,22 +940,16 @@ export function setDrumStep(voice: DrumVoiceId, step: number, velocity: number):
   const row = [...p.drums[voice]]
   row[step] = velocity
   const next = { ...p, drums: { ...p.drums, [voice]: row } }
-  // A step switched off forgets its roll, so switching it back on is a plain hit.
   if (velocity <= 0 && p.rolls?.[voice]?.[step]) next.rolls = withRoll(p.rolls, voice, step, 0)
   commitPattern(next)
 }
 
-/** `rolls` with one step changed, copying only the row that changes. */
 function withRoll(rolls: DrumPattern['rolls'], voice: DrumVoiceId, step: number, count: number): DrumPattern['rolls'] {
   const row = [...(rolls?.[voice] ?? Array<number>(MAX_STEPS).fill(0))]
   row[step] = count
   return { ...rolls, [voice]: row }
 }
 
-/**
- * Right-click a drum step: single hit → roll of 2 → 3 → 4 → single again.
- * An empty step becomes a roll of 2.
- */
 export function cycleDrumRoll(voice: DrumVoiceId, step: number): void {
   const p = selPattern(get())
   if (p.kind !== 'drums') return
@@ -561,15 +960,19 @@ export function cycleDrumRoll(voice: DrumVoiceId, step: number): void {
   commitPattern({ ...p, drums, rolls: withRoll(p.rolls, voice, step, count) })
 }
 
-/** Replace the open drum pattern with one of the ready-made grooves. */
 export function applyGroove(grooveId: string): void {
   const groove = GROOVES.find((g) => g.id === grooveId)
   const p = selPattern(get())
   if (!groove || p.kind !== 'drums') return
   commitPattern(writeDrumRows(newPattern('drums', p.trackId, p.name, groove.bars, p.id) as DrumPattern, groove.rows))
   const { bpm, kit } = get()
-  const hints = [Math.abs(bpm - groove.bpm) > 8 ? `~${groove.bpm} BPM` : null, kit.name !== groove.kit ? `the ${groove.kit} kit` : null].filter(Boolean)
-  showToast(`${groove.label} groove loaded into pattern ${p.name}${hints.length ? ` — sounds best with ${hints.join(' and ')}` : ''}. ⌘Z to undo.`)
+  const hints = [
+    Math.abs(bpm - groove.bpm) > 8 ? `~${groove.bpm} BPM` : null,
+    kit.name !== groove.kit ? `the ${groove.kit} kit` : null
+  ].filter(Boolean)
+  showToast(
+    `${groove.label} groove loaded into pattern ${p.name}${hints.length ? ` — sounds best with ${hints.join(' and ')}` : ''}. ⌘Z to undo.`
+  )
 }
 
 export function setChopStep(pad: number, step: number, velocity: number): void {
@@ -584,15 +987,10 @@ export function setChopStep(pad: number, step: number, velocity: number): void {
   commitPattern({ ...p, chops })
 }
 
-/** True when two notes share a pitch and their spans overlap. */
 function collides(a: SynthNote, b: SynthNote): boolean {
   return a.note === b.note && a.step < b.step + b.length && b.step < a.step + a.length
 }
 
-/**
- * Lay `added` on top of `base`: anything in `base` that they'd overlap on the
- * same pitch is replaced, so no two notes ever stack on one key.
- */
 export function layNotes(base: SynthNote[], added: SynthNote[]): SynthNote[] {
   return [...base.filter((n) => !added.some((a) => collides(a, n))), ...added]
 }
@@ -601,23 +999,20 @@ export function addNote(note: SynthNote): void {
   placeNotes([note])
 }
 
-/** Add several notes at once (a dropped chord), replacing whatever they land on. */
 export function placeNotes(added: SynthNote[]): void {
   const p = selPattern(get())
   if (p.kind === 'synth') commitPattern({ ...p, notes: layNotes(p.notes, added) })
 }
 
-/** Replace the whole note list (piano-roll edits compute it themselves). */
 export function setNotes(notes: SynthNote[]): void {
   const p = selPattern(get())
   if (p.kind === 'synth') commitPattern({ ...p, notes })
 }
 
-/** Copy the first half of the pattern onto the second (quick way to build 2/4-bar loops). */
 export function duplicateBars(): void {
   const p = selPattern(get())
   if (p.bars === 1) {
-    showToast('Set the pattern to 2 or 4 bars first, then duplicate')
+    showToast('Set the pattern to 2, 4, or 8 bars first, then duplicate')
     return
   }
   const half = patternSteps(p) / 2
@@ -634,19 +1029,16 @@ export function duplicateBars(): void {
   }
 }
 
-/** Erase everything in the open pattern (its clips stay on the timeline, now empty). */
 export function clearPattern(): void {
   const p = selPattern(get())
   commitPattern(newPattern(p.kind, p.trackId, p.name, p.bars, p.id))
 }
 
-/** Point a track's editor at a pattern. Looking around is not an edit, so it is not an undo step. */
 function showPattern(trackId: string, patternId: string): void {
   withoutHistory(() => updateTrack(trackId, { patternId }))
   syncProject()
 }
 
-/** Open one of the selected track's patterns in the editor (it is also what LOOP mode plays). */
 export function openPattern(patternId: string): void {
   const s = get()
   const pattern = s.patterns[patternId]
@@ -655,7 +1047,6 @@ export function openPattern(patternId: string): void {
   showPattern(s.selectedTrack, patternId)
 }
 
-/** First unused letter name among a track's patterns: A, B, … Z, then A2, B2, … */
 function nextPatternName(taken: Set<string>): string {
   for (let round = 1; ; round++) {
     for (let i = 0; i < 26; i++) {
@@ -673,11 +1064,6 @@ function clonePatternAs(source: Pattern, name: string): Pattern {
   return { ...structuredClone(source), id: uid('pat'), name }
 }
 
-/**
- * Make a new pattern on the selected track and open it: blank, or a copy of
- * the open one to turn into a variation. Clips already on the timeline keep
- * playing the pattern they had.
- */
 export function addPattern(copy: boolean): void {
   const s = get()
   const track = selTrack(s)
@@ -690,7 +1076,6 @@ export function addPattern(copy: boolean): void {
   syncProject()
 }
 
-/** Delete the open pattern and every clip that plays it. A track always keeps one pattern. */
 export function deleteOpenPattern(): void {
   const s = get()
   const track = selTrack(s)
@@ -720,10 +1105,6 @@ function commitClips(clips: Clip[], selectedClips?: string[]): void {
 
 const newClipId = (): string => uid('clip')
 
-/**
- * Select clips. Selecting exactly one also selects its track and opens its
- * pattern, so the editor below always shows what you just clicked.
- */
 export function selectClips(ids: string[]): void {
   const s = get()
   set({ selectedClips: ids })
@@ -737,10 +1118,6 @@ export function selectClips(ids: string[]): void {
   }
 }
 
-/**
- * Drop a pattern onto its track's lane at `start`, one pattern-length long.
- * Defaults to the pattern open in that track's editor.
- */
 export function addClip(trackId: string, start: number, patternId?: string): void {
   const s = get()
   const track = s.tracks.find((t) => t.id === trackId)
@@ -758,10 +1135,6 @@ export function addClip(trackId: string, start: number, patternId?: string): voi
   selectClips([clip.id])
 }
 
-/**
- * The one-click way to get a pattern into the song: append it to its track,
- * right after that track's last clip (on a bar line).
- */
 export function addPatternToSong(patternId: string = selTrack(get()).patternId): void {
   const s = get()
   const pattern = s.patterns[patternId]
@@ -772,12 +1145,10 @@ export function addPatternToSong(patternId: string = selTrack(get()).patternId):
   showToast(`Pattern ${pattern.name} added to the song at bar ${start / STEPS_PER_BAR + 1}`)
 }
 
-/** Replace clips with edited versions of themselves (move / trim); they overwrite what they land on. */
 export function placeClips(placed: Clip[]): void {
   if (placed.length) commitClips(carve(get().clips, placed, newClipId))
 }
 
-/** Put copies of clips on the timeline (Alt-drag) and select the copies. */
 export function copyClips(copies: Clip[]): void {
   if (!copies.length) return
   const fresh = copies.map((c) => ({ ...c, id: newClipId() }))
@@ -787,7 +1158,6 @@ export function copyClips(copies: Clip[]): void {
   )
 }
 
-/** Repeat the selected clips right after themselves — the fastest way to extend a section. */
 export function duplicateClips(): void {
   const s = get()
   const picked = s.clips.filter((c) => s.selectedClips.includes(c.id))
@@ -797,10 +1167,6 @@ export function duplicateClips(): void {
   copyClips(picked.map((c) => ({ ...c, start: c.start + span })))
 }
 
-/**
- * Cut clips at timeline step `at`. With `onlyIds`, just those; otherwise the
- * selected clips that span it, or — with nothing selected — every clip there.
- */
 export function splitClipsAt(at: number, onlyIds?: string[]): void {
   const s = get()
   const wanted = onlyIds ?? s.selectedClips
@@ -822,7 +1188,39 @@ export function splitClipsAt(at: number, onlyIds?: string[]): void {
   commitClips(clips, selected)
 }
 
-/** Clips copied with ⌘C / ⌘X, as they were when copied. */
+/** Merge 2+ selected clips on the same track (up to 8 bars) into one new pattern (⌘J). */
+export function joinSelectedClips(): void {
+  const s = get()
+  const picked = s.clips.filter((c) => s.selectedClips.includes(c.id))
+  if (picked.length < 2) {
+    showToast('Select 2 or more clips on the same track to join them')
+    return
+  }
+  const trackId = picked[0].trackId
+  if (!picked.every((c) => c.trackId === trackId)) {
+    showToast('Join works on clips from a single track at a time')
+    return
+  }
+  const name = nextPatternName(patternNames(s.patterns, trackId))
+  const merged = mergeClips(picked, s.patterns, uid('pat'), name, newClipId())
+  if (!merged) {
+    showToast('Selected clips span more than 8 bars — join works up to 8 bars')
+    return
+  }
+  const pickedIds = new Set(picked.map((c) => c.id))
+  const rest = s.clips.filter((c) => !pickedIds.has(c.id))
+  const nextClips = carve(rest, [merged.clip], newClipId)
+  releaseAllKeys()
+  set({
+    patterns: { ...s.patterns, [merged.pattern.id]: merged.pattern },
+    clips: nextClips,
+    selectedClips: [merged.clip.id],
+    tracks: s.tracks.map((t) => (t.id === trackId ? { ...t, patternId: merged.pattern.id } : t))
+  })
+  syncProject()
+  showToast(`Joined ${picked.length} clips into ${merged.pattern.bars}-bar pattern ${name}`)
+}
+
 let clipboard: Clip[] = []
 
 export function copySelectedClips(): void {
@@ -830,7 +1228,11 @@ export function copySelectedClips(): void {
   const picked = s.clips.filter((c) => s.selectedClips.includes(c.id))
   if (!picked.length) return
   clipboard = picked
-  showToast(picked.length === 1 ? 'Clip copied — ⌘V pastes it at the playhead' : `${picked.length} clips copied — ⌘V pastes them at the playhead`)
+  showToast(
+    picked.length === 1
+      ? 'Clip copied — ⌘V pastes it at the playhead'
+      : `${picked.length} clips copied — ⌘V pastes them at the playhead`
+  )
 }
 
 export function cutSelectedClips(): void {
@@ -838,14 +1240,8 @@ export function cutSelectedClips(): void {
   deleteClips()
 }
 
-/**
- * Paste the copied clips at `at`, keeping their spacing and tracks, then move
- * the playhead to the end of what was pasted so pressing ⌘V again continues
- * the row.
- */
 export function pasteClips(at: number): void {
   const s = get()
-  // The song may have changed since the copy: skip clips whose track or pattern is gone.
   const usable = clipboard.filter((c) => s.patterns[c.patternId] && s.tracks.some((t) => t.id === c.trackId))
   if (!usable.length) {
     showToast('Nothing to paste — select a clip and press ⌘C first')
@@ -861,10 +1257,6 @@ export function deleteClips(ids: string[] = get().selectedClips): void {
   if (ids.length) commitClips(get().clips.filter((c) => !ids.includes(c.id)))
 }
 
-/**
- * Give the selected clips their own copy of their pattern, so editing them
- * no longer changes the other clips that shared it.
- */
 export function makeClipsUnique(): void {
   const s = get()
   const picked = s.clips.filter((c) => s.selectedClips.includes(c.id))
@@ -881,7 +1273,6 @@ export function makeClipsUnique(): void {
   const pickedIds = new Set(picked.map((c) => c.id))
   const reassign = (patternId: string): string => cloneOf.get(patternId) ?? patternId
   const clips = s.clips.map((c) => (pickedIds.has(c.id) ? { ...c, patternId: reassign(c.patternId) } : c))
-  // Open the new copies in their tracks' editors: they are what the user is about to edit.
   const tracks = s.tracks.map((t) => {
     const clip = picked.find((c) => c.trackId === t.id)
     return clip ? { ...t, patternId: reassign(clip.patternId) } : t
@@ -892,7 +1283,6 @@ export function makeClipsUnique(): void {
   showToast(picked.length === 1 ? 'Clip now has its own pattern' : `${picked.length} clips now have their own patterns`)
 }
 
-/** Nudge the selected clips along the timeline by `delta` steps. */
 export function nudgeClips(delta: number): void {
   const s = get()
   const picked = s.clips.filter((c) => s.selectedClips.includes(c.id))
@@ -919,7 +1309,6 @@ function setTrackPatch(trackId: string, patch: SynthPatch): void {
   updateTrack(trackId, { patch })
 }
 
-/** Edit the selected synth track's sound in place. */
 export function updatePatch(edit: (patch: SynthPatch) => void): void {
   const track = selTrack(get())
   if (!track.patch) return
@@ -935,7 +1324,6 @@ export function loadPatch(patch: SynthPatch): void {
   setTrackPatch(track.id, clonePatch(patch))
 }
 
-/** Roll a random aggressive sound (the CHAOS button). */
 export function chaosPatch(): void {
   loadPatch(randomPatch())
 }
@@ -964,7 +1352,6 @@ export function updateDrumVoice(id: DrumVoiceId, patch: Partial<DrumVoice>): voi
   set({ kit })
 }
 
-/** PUNCH / CRUNCH / ROOM: processing on the whole kit. */
 export function updateKitBus(patch: Partial<Pick<DrumKit, 'punch' | 'crunch' | 'room'>>): void {
   const kit = { ...cloneKit(get().kit), ...patch }
   studio.setKit(kit)
@@ -980,19 +1367,19 @@ export function loadKit(kit: DrumKit): void {
 
 // ---------- Drum samples ----------
 
-/** Paths whose audio the engine already holds, and decodes in flight (so a path is only read once). */
-const decodedSamples = new Set<string>()
+/** Paths whose audio the engine already holds, plus their AudioBuffers for offline WAV bounce. */
+const decodedSampleBuffers = new Map<string, AudioBuffer>()
 const pendingSamples = new Map<string, Promise<boolean>>()
 
 function ensureSample(path: string): Promise<boolean> {
-  if (decodedSamples.has(path)) return Promise.resolve(true)
+  if (decodedSampleBuffers.has(path)) return Promise.resolve(true)
   const pending =
     pendingSamples.get(path) ??
     (async () => {
       try {
         const buffer = await engine.decode(await readSampleFile(path))
         studio.setDrumSample(path, buffer)
-        decodedSamples.add(path)
+        decodedSampleBuffers.set(path, buffer)
         return true
       } catch {
         return false
@@ -1004,12 +1391,6 @@ function ensureSample(path: string): Promise<boolean> {
   return pending
 }
 
-/**
- * Bytes of a sample. User samples are absolute paths read through the preload;
- * built-in ones ('builtin:…') live in the app's samples folder next to
- * index.html — fetched over http in development, and read from disk (inside
- * the app archive) in the packaged app, where the page is a file:// URL.
- */
 async function readSampleFile(path: string): Promise<ArrayBuffer> {
   if (!path.startsWith(BUILTIN_PREFIX)) return window.stemdeck.readFile(path)
   const url = new URL(`samples/${path.slice(BUILTIN_PREFIX.length)}`, document.baseURI)
@@ -1019,22 +1400,22 @@ async function readSampleFile(path: string): Promise<ArrayBuffer> {
   return response.arrayBuffer()
 }
 
-/** Decode every sample a kit uses. Pads whose file is missing keep playing their built-in sound. */
 function loadKitSamples(kit: DrumKit): void {
   const used = DRUM_VOICES.map((id) => kit.voices[id].sample).filter((sample) => sample !== null)
   if (!used.length) return
-  void Promise.all(used.map(async (sample) => ((await ensureSample(sample.path)) ? null : sample.name))).then((missing) => {
-    const names = missing.filter((name) => name !== null)
-    if (names.length) showToast(`Couldn't find ${names.join(', ')} — ${names.length === 1 ? 'that pad plays its' : 'those pads play their'} built-in sound`)
-  })
+  void Promise.all(used.map(async (sample) => ((await ensureSample(sample.path)) ? null : sample.name))).then(
+    (missing) => {
+      const names = missing.filter((name) => name !== null)
+      if (names.length)
+        showToast(
+          `Couldn't find ${names.join(', ')} — ${names.length === 1 ? 'that pad plays its' : 'those pads play their'} built-in sound`
+        )
+    }
+  )
 }
 
 const AUDIO_FILE = /\.(wav|aiff?|mp3|flac|ogg|m4a|aac)$/i
 
-/**
- * Put a sound on a drum pad (it replaces the synthesized sound until cleared):
- * a user file by absolute path, or a bundled one by its 'builtin:' path.
- */
 export async function loadDrumSample(id: DrumVoiceId, path: string): Promise<void> {
   const name = builtinLabel(path) ?? path.split(/[\\/]/).pop() ?? 'sample'
   if (!AUDIO_FILE.test(path)) {
@@ -1046,8 +1427,6 @@ export async function loadDrumSample(id: DrumVoiceId, path: string): Promise<voi
     return
   }
   const voice = get().kit.voices[id]
-  // A fresh sample starts neutral — the pad's synth settings (a short decay, a dark tone) would
-  // otherwise cut it off or muffle it. They are kept with the sample and come back when it is removed.
   const synth = voice.sample?.synth ?? { tune: voice.tune, decay: voice.decay, tone: voice.tone, drive: voice.drive }
   const neutral = voice.sample ? {} : { tune: 0, decay: 1, tone: 0.5, drive: 0 }
   updateDrumVoice(id, { ...neutral, sample: { path, name, synth } })
@@ -1056,13 +1435,11 @@ export async function loadDrumSample(id: DrumVoiceId, path: string): Promise<voi
   studio.triggerDrum(id, 0.9)
 }
 
-/** The LOAD SAMPLE button: pick a file with the system dialog. */
 export async function pickDrumSample(id: DrumVoiceId): Promise<void> {
   const [path] = await window.stemdeck.openAudioDialog()
   if (path) await loadDrumSample(id, path)
 }
 
-/** Back to the pad's built-in synthesized sound. */
 export function clearDrumSample(id: DrumVoiceId): void {
   updateDrumVoice(id, { ...get().kit.voices[id].sample?.synth, sample: null })
 }
@@ -1093,7 +1470,6 @@ function stemPath(trackId: string, source: ChopSource): string | null {
   return track.stems?.[source] ?? null
 }
 
-/** Decode a library track (or one of its stems) into the chopper. */
 export async function loadChopTrack(
   trackId: string,
   source: ChopSource = 'mix',
@@ -1113,7 +1489,6 @@ export async function loadChopTrack(
     chopData.peaks = computePeaks(buffer, 2400)
     studio.setChopBuffer(buffer)
     const prev = get().chop
-    // Keep a hand-tuned grid when only the stem changes; otherwise take the analysis.
     const sameTrack = prev.trackId === trackId
     const chop: ChopSettings = {
       ...prev,
@@ -1124,7 +1499,6 @@ export async function loadChopTrack(
       startBeat: sameTrack || restoring ? prev.startBeat : 0
     }
     studio.setChopSettings(chop)
-    // Reloading a sample for a restored song is not an edit, so it must not become an undo step.
     const commit = (): void => set({ chop, chopTitle: track.name, chopLoading: false })
     if (restoring) withoutHistory(commit)
     else commit()
@@ -1140,12 +1514,10 @@ export function updateChop(patch: Partial<ChopSettings>): void {
   set({ chop })
 }
 
-/** Move the 16-pad window to start at `beat` (beats after the grid offset). */
 export function setChopStart(beat: number): void {
   updateChop({ startBeat: Math.max(0, Math.round(beat * 2) / 2) })
 }
 
-/** Shift the pad window by whole pages of 16 chops. */
 export function pageChops(direction: 1 | -1): void {
   const { startBeat, sliceBeats } = get().chop
   setChopStart(startBeat + direction * sliceBeats * CHOP_PADS)
@@ -1153,7 +1525,6 @@ export function pageChops(direction: 1 | -1): void {
 
 // ---------- Live playing (+ recording into the pattern) ----------
 
-/** Step of the open pattern that a hit played right now should be recorded on, or null when not recording. */
 function recordStep(): number | null {
   if (!get().recordArm || !studio.playing) return null
   const pos = editorPosition()
@@ -1191,7 +1562,6 @@ export function hitChop(pad: number, velocity = 1): void {
   if (step !== null) setChopStep(pad, step, velocity)
 }
 
-/** Live synth notes by MIDI number: the track sounding them, and where recording started. */
 const liveNotes = new Map<number, { trackId: string; startPos: number | null }>()
 
 export function synthDown(midi: number, velocity = 0.9): void {
@@ -1228,7 +1598,6 @@ export function releaseAllKeys(): void {
 
 // ---------- Chord pads ----------
 
-/** Play chord pad `pad` (0..8) of the current song key; replaces any held chord. */
 export function chordDown(pad: number, seventh: boolean, velocity = 0.8): void {
   const { songKey, songScale, keyOctave, activeChord } = get()
   const def = chordPads(songScale)[pad]
@@ -1239,7 +1608,6 @@ export function chordDown(pad: number, seventh: boolean, velocity = 0.8): void {
   for (const midi of notes) synthDown(midi, velocity)
 }
 
-/** Release the held chord (no-op when `pad` is given and a different pad is held). */
 export function chordUp(pad?: number): void {
   const active = get().activeChord
   if (!active || (pad !== undefined && pad !== active.pad)) return
@@ -1257,7 +1625,6 @@ export function setSongKey(key: number, scale: SongScale): void {
   set({ songKey: ((key % 12) + 12) % 12, songScale: scale })
 }
 
-/** Use the key StemDeck detected for the track on a deck. */
 export function matchDeckKey(deckIndex: number): void {
   const { decks, library } = useStore.getState()
   const track = library.find((t) => t.id === decks[deckIndex].trackId)

@@ -96,7 +96,7 @@ export class SynthInstrument {
   private disposed = false
 
   constructor(
-    private readonly ctx: AudioContext,
+    private readonly ctx: BaseAudioContext,
     bus: { dry: AudioNode; reverb: AudioNode; delay: AudioNode },
     private readonly noiseBuffer: AudioBuffer
   ) {

@@ -26,8 +26,8 @@ export type ArrangeTool = 'select' | 'split'
 /** Which panel keyboard editing shortcuts (Delete, arrows…) apply to. */
 export type FocusArea = 'arrange' | 'editor'
 
-export const ZOOM_MIN = 20
-export const ZOOM_MAX = 140
+export const ZOOM_MIN = 8
+export const ZOOM_MAX = 160
 
 export interface StudioState extends SongData {
   view: AppView
@@ -54,6 +54,16 @@ export interface StudioState extends SongData {
   zoom: number
   tool: ArrangeTool
   focus: FocusArea
+  /** GarageBand-style workspace drawers & layout. */
+  showSmartControls: boolean
+  showEditor: boolean
+  showLibraryDrawer: boolean
+  showArrangementTrack: boolean
+  followPlayhead: boolean
+  arrangeHeight: number
+  /** Export modal & audio render progress. */
+  exportModalOpen: boolean
+  exporting: boolean
   userPatches: SynthPatch[]
   userKits: DrumKit[]
   selectedDrum: DrumVoiceId
@@ -129,12 +139,19 @@ const PERSISTED = [
   'tracks',
   'patterns',
   'clips',
+  'sections',
   'mode',
   'songPos',
   'cycle',
   'cycleOn',
   'snap',
   'zoom',
+  'showSmartControls',
+  'showEditor',
+  'showLibraryDrawer',
+  'showArrangementTrack',
+  'followPlayhead',
+  'arrangeHeight',
   'userPatches',
   'kit',
   'userKits',
@@ -160,7 +177,7 @@ function readJson(key: string): Record<string, unknown> | null {
 }
 
 interface LegacyPattern {
-  bars: 1 | 2 | 4
+  bars: 1 | 2 | 4 | 8
   drums: DrumPattern['drums']
   chops: number[][]
   notes: SynthNote[]
@@ -232,12 +249,20 @@ export const useStudio = create<StudioState>(() => ({
   metronome: saved.metronome ?? false,
   playing: false,
   recordArm: false,
-  mode: saved.mode ?? 'loop',
+  mode: saved.mode ?? 'song',
   songPos: saved.songPos ?? 0,
   snap: saved.snap ?? STEPS_PER_BAR,
-  zoom: saved.zoom ?? 56,
+  zoom: saved.zoom ?? 44,
   tool: 'select',
-  focus: 'editor',
+  focus: 'arrange',
+  showSmartControls: saved.showSmartControls ?? false,
+  showEditor: saved.showEditor ?? true,
+  showLibraryDrawer: saved.showLibraryDrawer ?? false,
+  showArrangementTrack: saved.showArrangementTrack ?? true,
+  followPlayhead: saved.followPlayhead ?? true,
+  arrangeHeight: typeof saved.arrangeHeight === 'number' ? Math.max(180, Math.min(680, saved.arrangeHeight)) : 430,
+  exportModalOpen: false,
+  exporting: false,
   userPatches: (saved.userPatches ?? []).map(normalizePatch),
   userKits: (saved.userKits ?? []).map((k) => normalizeKit(k, DRUM_KITS)),
   selectedDrum: 'kick',
@@ -254,7 +279,7 @@ function persist(): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(PERSISTED.map((key) => [key, s[key]]))))
   } catch {
-    // storage full/unavailable — the session still works, it just won't persist
+    // storage full/unavailable — disk storage still persists every song safely
   }
 }
 

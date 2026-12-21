@@ -28,6 +28,7 @@ const SCHEDULE_AHEAD = 0.12
 
 interface TrackBus {
   dry: GainNode
+  pan: StereoPannerNode
   reverb: GainNode
   delay: GainNode
 }
@@ -311,12 +312,13 @@ export class StudioEngine implements StudioEngineApi {
       throw new Error('Studio audio graph is not initialized')
     }
     const dry = ctx.createGain()
+    const pan = ctx.createStereoPanner()
     const reverb = ctx.createGain()
     const delay = ctx.createGain()
-    dry.connect(this.studioMaster)
+    dry.connect(pan).connect(this.studioMaster)
     reverb.connect(this.reverbInput)
     delay.connect(this.delayInput)
-    return { dry, reverb, delay }
+    return { dry, pan, reverb, delay }
   }
 
   private reconcileSynths(): void {
@@ -344,6 +346,7 @@ export class StudioEngine implements StudioEngineApi {
       this.synths.delete(id)
       const bus = this.synthBuses.get(id)
       bus?.dry.disconnect()
+      bus?.pan.disconnect()
       bus?.reverb.disconnect()
       bus?.delay.disconnect()
       this.synthBuses.delete(id)
@@ -690,7 +693,11 @@ export class StudioEngine implements StudioEngineApi {
   }
 
   setTrack(trackId: string, state: MixerTrack): void {
-    const remembered = { volume: clamp(state.volume, 0, 1), mute: state.mute }
+    const remembered: MixerTrack = {
+      volume: clamp(state.volume, 0, 1),
+      mute: state.mute,
+      pan: clamp(state.pan ?? 0, -1, 1)
+    }
     this.trackStates.set(trackId, remembered)
     this.applyTrack(trackId, remembered)
   }
@@ -698,6 +705,7 @@ export class StudioEngine implements StudioEngineApi {
   private applyTrack(trackId: string, state: MixerTrack): void {
     if (!this.ctx) return
     const gain = state.mute ? 0 : clamp(state.volume, 0, 1)
+    const pan = clamp(state.pan ?? 0, -1, 1)
     const time = this.ctx.currentTime
     const buses: TrackBus[] = []
     if (trackId === DRUM_TRACK && this.drumBus) buses.push(this.drumBus)
@@ -706,6 +714,7 @@ export class StudioEngine implements StudioEngineApi {
     if (synthBus) buses.push(synthBus)
     for (const bus of buses) {
       bus.dry.gain.setTargetAtTime(gain, time, 0.015)
+      bus.pan.pan.setTargetAtTime(pan, time, 0.015)
       bus.reverb.gain.setTargetAtTime(gain, time, 0.015)
       bus.delay.gain.setTargetAtTime(gain, time, 0.015)
     }

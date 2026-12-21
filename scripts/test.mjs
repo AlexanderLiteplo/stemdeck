@@ -10,6 +10,8 @@ const TESTS = [
   'src/renderer/src/studio/clips.test.ts',
   'src/renderer/src/studio/templates.test.ts',
   'src/renderer/src/studio/drumsynth.test.ts',
+  'src/renderer/src/studio/bounce.test.ts',
+  'src/main/songs-store.test.ts',
   'src/main/separator-log.test.ts',
   'src/main/stem-files.test.ts',
   'src/renderer/src/stem-layout.test.ts',

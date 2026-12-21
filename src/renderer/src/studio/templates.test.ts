@@ -48,6 +48,21 @@ for (const template of SONG_TEMPLATES) {
 const jungle = SONG_TEMPLATES.find((t) => t.id === 'jungle')!.build()
 check(jungle.bpm === 165, 'jungle tempo')
 check(jungle.tracks.filter((t) => t.kind === 'synth').length === 3, 'jungle has bass, pad and stab')
+check(jungle.sections.length === 4, 'jungle has 4 arrangement sections')
+
+const house = SONG_TEMPLATES.find((t) => t.id === 'house')!.build()
+check(house.bpm === 124 && house.sections.length === 7, 'house template has 7 sections at 124 BPM')
+
+const blueprint = SONG_TEMPLATES.find((t) => t.id === 'blueprint')!.build()
+check(blueprint.sections.length === 7 && blueprint.clips.length === 0, 'blueprint template starts empty with 7 sections')
+
+// Legacy 64-step drum arrays pad cleanly to 128 steps (8 bars) on sanitizeSong.
+const legacy64 = structuredClone(jungle)
+const drumPat = Object.values(legacy64.patterns).find((p) => p.kind === 'drums') as DrumPattern
+drumPat.drums.kick = drumPat.drums.kick.slice(0, 64)
+const upgraded = sanitizeSong(legacy64)!
+const upgradedDrum = Object.values(upgraded.patterns).find((p) => p.kind === 'drums') as DrumPattern
+check(upgradedDrum.drums.kick.length === 128, 'legacy 64-step drum array padded to 128 steps')
 
 // Grooves: every row has the right number of steps (writeDrumRows throws otherwise),
 // every groove has a kick or a snare, and rolls only sit on steps that are hit.
